@@ -1,0 +1,14 @@
+name = "{{NAME}}"
+defaultTargets = ["Learn", "Tests"]
+
+# 自分が書くコード(エージェントは編集できない)
+[[lean_lib]]
+name = "Learn"
+srcDir = "src"
+globs = ["Learn.+"]
+
+# エージェントが書く課題チェック。src の定理が期待どおりの型を持つかを確かめる
+[[lean_lib]]
+name = "Tests"
+srcDir = "tests"
+globs = ["Tests.+"]

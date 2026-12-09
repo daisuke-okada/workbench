@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  templates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan (Lean)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain stable
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check shell scripts
+        run: shellcheck -S warning scripts/new scripts/selftest claude/install.sh claude/hooks/stop-verify.sh claude/hooks/refresh-github-orgs claude/hooks/test-guard-github kit/githooks/pre-commit
+      - name: Test GitHub guard hook
+        run: claude/hooks/test-guard-github
+      - name: Build every template and run verify
+        run: |
+          git config --global user.email ci@example.com
+          git config --global user.name ci
+          scripts/selftest

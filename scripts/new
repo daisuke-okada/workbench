@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# 雛形から新しいプロジェクトを作る。
+#
+#   scripts/new learn/lean lean-basics   → ~/dev/learn/lean-basics
+#
+# 種類(learn/lean など)は templates/ の下のフォルダ名。
+# 種類の上の階層に _common があれば、先にそれをコピーしてから重ねる。
+# kit/ の共通部品はプロジェクトの .workbench/ にコピーする(各プロジェクトが単体で動くように)。
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+
+if [ $# -lt 2 ]; then
+  echo "使い方: scripts/new <種類> <名前> [作成先の親フォルダ]" >&2
+  echo "種類:" >&2
+  (cd "$root/templates" && find . -mindepth 2 -maxdepth 2 -type d ! -name '_*' | sed 's|^\./|  |') >&2
+  exit 1
+fi
+
+kind="$1"
+name="$2"
+group="${kind%%/*}"
+parent="${3:-$root/${group/app/apps}}"
+target="$parent/$name"
+template="$root/templates/$kind"
+
+if ! [[ "$name" =~ ^[a-z][a-z0-9-]*$ ]]; then
+  echo "名前は英小文字・数字・ハイフンで、英字から始めてください: $name" >&2
+  exit 1
+fi
+[ -d "$template" ] || { echo "雛形がありません: templates/$kind" >&2; exit 1; }
+[ -e "$target" ] && { echo "既に存在します: $target" >&2; exit 1; }
+
+mkdir -p "$target"
+common="$root/templates/$group/_common"
+[ -d "$common" ] && cp -R "$common/." "$target/"
+cp -R "$template/." "$target/"
+
+mkdir -p "$target/.workbench"
+cp "$root/kit/verify/lib.sh" "$target/.workbench/verify-lib.sh"
+
+# 名前の埋め込み(Lean のパッケージ名などは英数字のみのため、ハイフンを除いた形も用意)
+pascal="$(echo "$name" | awk -F- '{for(i=1;i<=NF;i++) printf toupper(substr($i,1,1)) substr($i,2)}')"
+grep -rl '{{NAME}}' "$target" 2>/dev/null | while read -r f; do
+  sed -e "s/{{NAME}}/$pascal/g" "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+done
+
+cd "$target"
+
+# Lean: 雛形の "stable" を、作成時点の具体的なバージョンに固定する(再現性のため)
+if [ -f lean-toolchain ] && grep -q ':stable$' lean-toolchain && command -v lean >/dev/null 2>&1; then
+  version="$(lean --version | sed -n 's/^Lean (version \([0-9][^,]*\),.*/\1/p')"
+  [ -n "$version" ] && echo "leanprover/lean4:v$version" > lean-toolchain
+fi
+
+git init -q -b main
+mkdir -p .githooks
+cp "$root/kit/githooks/pre-commit" .githooks/pre-commit
+chmod +x .githooks/pre-commit verify
+git config core.hooksPath .githooks
+
+echo "作成しました: $target"
+echo "次: cd $target && ./verify"

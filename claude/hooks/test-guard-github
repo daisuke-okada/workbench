@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# guard-github.py のテスト。架空のアカウントと organization で判定を確かめる。
+#   me        : 自分(書き込み可)
+#   acme-corp : 所属 organization(一切触れない)
+#   someone   : 他人(読み取りのみ可)
+set -uo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+mkdir -p "$work/conf" "$work/mine" "$work/corp" "$work/noconf"
+printf 'me\n' > "$work/conf/github-allowed-owners"
+printf '# test\nacme-corp\n' > "$work/conf/github-blocked-owners.local"
+printf 'me\n' > "$work/noconf/github-allowed-owners"
+git -C "$work/mine" init -q && git -C "$work/mine" remote add origin https://github.com/me/app.git
+git -C "$work/corp" init -q && git -C "$work/corp" remote add origin git@github.com:acme-corp/secret.git
+
+pass=0 fail=0
+run() { # 期待(allow|block) cwd コマンド [設定フォルダ]
+  local expect="$1" cwd="$2" cmd="$3" conf="${4:-$work/conf}"
+  local json
+  json="$(jq -n --arg c "$cmd" --arg d "$cwd" '{tool_name:"Bash",tool_input:{command:$c},cwd:$d}')"
+  GUARD_GITHUB_CONFIG_DIR="$conf" python3 "$here/guard-github.py" <<<"$json" 2>/dev/null
+  local code=$? got=allow
+  [ "$code" -eq 2 ] && got=block
+  if [ "$got" = "$expect" ]; then
+    pass=$((pass + 1))
+  else
+    fail=$((fail + 1))
+    echo "✘ 期待 $expect / 実際 $got (exit $code): [$cwd] $cmd"
+  fi
+}
+
+M="$work/mine" C="$work/corp" N="$work"
+
+# 自分のアカウント
+run allow "$M" "gh repo create workbench --public --source . --push"
+run allow "$M" "gh repo create me/workbench --public"
+run allow "$M" "gh pr create --fill"
+run allow "$M" "git push -u origin main"
+run allow "$N" "gh api repos/me/workbench -X PATCH -f description=x"
+run allow "$N" "git remote add origin https://github.com/me/workbench.git"
+run allow "$N" "ls -la && echo done"
+run allow "$N" "gh auth status"
+
+# 所属 organization: 読み取りも含めて止める
+run block "$N" "gh org list"
+run block "$N" "gh repo list --org acme-corp"
+run block "$N" "gh repo view acme-corp/secret"
+run block "$N" "gh repo list acme-corp"
+run block "$N" "gh search repos --owner=acme-corp foo"
+run block "$N" "gh gist list --filter acme-corp"
+run block "$N" "gh repo clone acme-corp/secret"
+run block "$N" "git clone https://github.com/acme-corp/secret"
+run block "$N" "gh issue list -R acme-corp/secret"
+run block "$N" "gh api orgs/acme-corp/members"
+run block "$N" "gh api /user/orgs"
+run block "$N" "gh api repos/acme-corp/secret"
+run block "$N" "curl -s https://api.github.com/orgs/acme-corp"
+run block "$N" "open https://github.com/orgs/acme-corp/people"
+run block "$C" "gh pr list"
+run block "$C" "git push origin main"
+run block "$C" "git -C . push"
+run block "$N" "cd x && GH_TOKEN=1 gh pr merge 3 -R acme-corp/secret"
+run block "$N" "gh api graphql -f query='mutation { deleteRepository }'"
+run block "$N" "gh api graphql -f query='{ organization(login:\"a\") { id } }'"
+run block "$N" "gh repo create acme-corp/new --private"
+run block "$N" "gh project list --owner acme-corp"
+
+# 他人のアカウント: 読み取りは可、書き込みは不可
+run allow "$N" "git clone https://github.com/someone/lib"
+run allow "$N" "gh repo view someone/lib"
+run allow "$N" "gh issue list -R someone/lib"
+run block "$N" "gh issue create -R someone/lib --title x --body y"
+run block "$N" "gh pr comment 1 -R someone/lib --body hi"
+run block "$N" "gh repo fork someone/lib"
+run block "$N" "gh api repos/someone/lib/issues -f title=x"
+run block "$N" "git push https://github.com/someone/lib.git main"
+
+# 所属 organization の一覧が無いときは止める側に倒す
+run block "$N" "gh repo view someone/lib" "$work/noconf"
+run allow "$M" "git push origin main" "$work/noconf"
+
+echo "guard-github: $pass 件通過、$fail 件失敗"
+[ "$fail" -eq 0 ]

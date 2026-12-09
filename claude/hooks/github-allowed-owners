@@ -1,0 +1,3 @@
+# エージェントが GitHub で操作してよいアカウント(1行に1つ)。
+# ここに無い owner(organization を含む)への操作は、guard-github.py が止める。
+daisuke-okada

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# 所属している organization の一覧を github-blocked-owners.local に書き出す。
+# このファイルは git の管理外(organization 名を公開リポジトリに載せないため)。
+# organization に参加・脱退したら、もう一度実行する。
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+out="$here/github-blocked-owners.local"
+orgs="$(gh api user/orgs --paginate -q '.[].login')"
+
+{
+  echo "# gh api user/orgs から自動生成($(date +%Y-%m-%d))。編集しない。"
+  printf '%s\n' "$orgs"
+} > "$out"
+
+echo "所属 organization を $(printf '%s\n' "$orgs" | grep -c . || true) 件、$out に書き出しました。"

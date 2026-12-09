@@ -1,0 +1,13 @@
+# 各プロジェクトはそれぞれ別のリポジトリ
+/apps/
+/learn/
+
+# 秘密情報・マシン固有の設定
+.env
+.env.*
+!.env.example
+settings.local.json
+*.local
+
+.DS_Store
+node_modules/

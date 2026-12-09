@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# すべての雛形からプロジェクトを一時フォルダに作り、./verify が通ることを確かめる。
+# 雛形が壊れていないことを保証するため、CI でも実行する。
+set -uo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+failed=()
+for kind in $(cd "$root/templates" && find . -mindepth 2 -maxdepth 2 -type d ! -name '_*' | sed 's|^\./||' | sort); do
+  echo "=== $kind ==="
+  name="selftest-$(echo "$kind" | tr '/' '-')"
+  if "$root/scripts/new" "$kind" "$name" "$work" >/dev/null && (cd "$work/$name" && ./verify); then
+    echo "=== $kind: OK ==="
+  else
+    echo "=== $kind: 失敗 ==="
+    failed+=("$kind")
+  fi
+done
+
+if [ "${#failed[@]}" -gt 0 ]; then
+  echo "selftest: 失敗 → ${failed[*]}"
+  exit 1
+fi
+echo "selftest: すべての雛形が通過"

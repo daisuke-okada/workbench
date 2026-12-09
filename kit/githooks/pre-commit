@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# コミット前にシークレットが含まれていないか調べる。
+# gitleaks が無い場合は、黙って通さずにコミットを止める。
+set -euo pipefail
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-commit: gitleaks が見つかりません。brew install gitleaks で入れてください。" >&2
+  echo "            (シークレット検知なしでコミットしないため、ここで止めています)" >&2
+  exit 1
+fi
+
+gitleaks git --staged --redact --no-banner --log-level warn

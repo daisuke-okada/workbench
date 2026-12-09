@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# 課題が解けているかを判定する。ビルドが通り、sorry が残っていなければ合格。
+set -uo pipefail
+cd "$(dirname "$0")"
+. .workbench/verify-lib.sh
+
+no_sorry() {
+  if grep -rnw sorry src tests --include='*.lean'; then
+    echo "sorry が残っています。証明を埋めてください。"
+    return 1
+  fi
+}
+
+if need lake "brew install elan-init && elan default stable"; then
+  step "ビルド(src と tests)" lake build
+  step "sorry が残っていない" no_sorry
+fi
+finish
