@@ -60,6 +60,18 @@ form.status { display:flex; gap:6px; flex-wrap:wrap; }
 form.status button { font:inherit; font-size:13px; padding:4px 10px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--ink); cursor:pointer; }
 form.status button[aria-pressed="true"] { border-color:currentColor; font-weight:600; }
 .empty { color:var(--quiet); padding:24px 0; }
+form.stack { display:grid; gap:10px; margin-top:8px; }
+form.stack label { display:grid; gap:4px; font-size:13px; color:var(--quiet); }
+form.stack label.check { display:flex; align-items:center; gap:6px; }
+input[type=text], textarea, select { font:inherit; color:var(--ink); background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:6px 8px; }
+textarea { min-height:72px; resize:vertical; }
+.actions { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+button.primary { font:inherit; font-size:14px; font-weight:600; padding:6px 14px; border-radius:6px; border:1px solid var(--review); background:var(--review); color:#fff; cursor:pointer; }
+button.quietbtn { font:inherit; font-size:13px; padding:5px 12px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--ink); cursor:pointer; }
+button:disabled { opacity:.5; cursor:default; }
+.running { color:var(--doing); font-weight:600; }
+pre.runlog { background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:10px; font-size:12px; line-height:1.5; white-space:pre-wrap; max-height:320px; overflow:auto; margin:8px 0 0; }
+details.new { margin: 0 0 8px; } details.new summary { cursor:pointer; font-weight:600; }
 `;
 
 /** 記録が変わったら自動で再読み込みする(3秒ごとに /api/stamp を確認)。 */
@@ -69,12 +81,30 @@ async function poll() {
   try {
     const r = await fetch('/api/stamp', { headers: { 'X-WB': '1' } });
     const s = await r.text();
-    if (stamp !== null && s !== stamp) location.reload();
-    stamp = s;
+    const typing = [...document.querySelectorAll('input[type=text], textarea')].some((el) => el.value.trim() !== '');
+    if (stamp !== null && s !== stamp && !typing) location.reload();
+    if (!typing) stamp = s;
   } catch {}
   setTimeout(poll, 3000);
 }
 poll();
+for (const f of document.querySelectorAll('form[data-post]')) {
+  f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const body = {};
+    for (const el of f.elements) {
+      if (el.name) body[el.name] = el.type === 'checkbox' ? el.checked : el.value;
+    }
+    const buttons = f.querySelectorAll('button');
+    buttons.forEach((b) => { b.disabled = true; });
+    const r = await fetch(f.dataset.post, {
+      method: 'POST', headers: { 'X-WB': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    if (!r.ok) { alert(await r.text()); buttons.forEach((b) => { b.disabled = false; }); return; }
+    const data = await r.json().catch(() => ({}));
+    if (data.redirect) location.href = data.redirect; else location.reload();
+  });
+}
 for (const b of document.querySelectorAll('[data-status]')) {
   b.addEventListener('click', async () => {
     const r = await fetch(location.pathname + '/status', {
@@ -101,11 +131,24 @@ function badge(status: Status): Raw {
   return html`<span class="badge s-${status}">${STATUS_LABEL[status]}</span>`;
 }
 
-function card(task: Task, now: Date): Raw {
+export interface ListView {
+  projects: readonly string[];
+  running: string | null;
+}
+
+export interface TaskView {
+  /** このタスクが自走中 */
+  running: boolean;
+  /** どれかのタスクが自走中(同時に1つだけ) */
+  busy: boolean;
+  log: string;
+}
+
+function card(task: Task, now: Date, running: boolean): Raw {
   const last = task.log.at(-1);
   const attention = task.status === "waiting" || task.status === "review";
   return html`<a class="card${attention ? raw(` attention ${task.status}`) : ""}" href="/t/${task.id}">
-  <div class="row">${badge(task.status)}<span class="title">${task.title}</span>
+  <div class="row">${badge(task.status)}${running ? html`<span class="running">自走中</span>` : null}<span class="title">${task.title}</span>
     <span class="quiet">${projectLabel(task.project)} · ${ago(task.updated, now)}</span></div>
   ${last ? html`<div class="last quiet">${last.text}</div>` : null}
 </a>`;
@@ -118,20 +161,52 @@ const GROUPS: readonly { title: string; statuses: readonly Status[] }[] = [
   { title: "完了", statuses: ["done"] },
 ];
 
-export function renderList(tasks: Task[], now: Date = new Date()): string {
+function newTaskForm(view: ListView): Raw {
+  const options = view.projects.map((p) => html`<option value="${p}">${projectLabel(p)}</option>`);
+  return html`<details class="new"${view.projects.length > 0 ? null : raw(" hidden")}><summary>新しいタスク</summary>
+<section class="block"><form class="stack" data-post="/tasks">
+  <label>題<input type="text" name="title" required placeholder="例: 家計簿アプリの入力画面を作る"></label>
+  <label>目的<input type="text" name="goal" required placeholder="何のためにやるか"></label>
+  <label>完了条件<input type="text" name="done" required placeholder="どうなったら完了か(確かめられる形で)"></label>
+  <label>プロジェクト<select name="project">${options}</select></label>
+  <div class="actions"><label class="check"><input type="checkbox" name="run"${view.running ? raw(" disabled") : null}> 作ったらすぐ自走させる</label>
+  <button class="primary" type="submit">作る</button></div>
+</form></section></details>`;
+}
+
+export function renderList(tasks: Task[], now: Date = new Date(), view: ListView = { projects: [], running: null }): string {
   const groups = GROUPS.map((g) => {
     const items = tasks.filter((t) => g.statuses.includes(t.status));
     if (items.length === 0) return null;
-    return html`<h2>${g.title}(${items.length})</h2>${items.map((t) => card(t, now))}`;
+    return html`<h2>${g.title}(${items.length})</h2>${items.map((t) => card(t, now, t.id === view.running))}`;
   }).filter((g): g is Raw => g !== null);
   return page(
     "workbench",
     html`<header><h1>workbench</h1><span class="quiet">${tasks.length} 件のタスク</span></header>
+${newTaskForm(view)}
 ${groups.length ? groups : html`<p class="empty">タスクはまだありません。セッションでファイルを変更すると、エージェントが登録します。</p>`}`,
   );
 }
 
-export function renderTask(task: Task, now: Date = new Date()): string {
+function runSection(task: Task, view: TaskView): Raw {
+  const log = view.log ? html`<pre class="runlog">${view.log}</pre>` : null;
+  if (view.running) {
+    return html`<section class="block"><h3>自走</h3>
+<div class="actions"><span class="running">自走中です。あなたの番になったら通知します。</span>
+<form data-post="/t/${task.id}/stop"><button class="quietbtn" type="submit">止める</button></form></div>${log}</section>`;
+  }
+  if (task.status === "done") return html`<section class="block"><h3>自走</h3><p class="quiet">完了したタスクです。</p></section>`;
+  const yourTurn = task.status === "waiting" || task.status === "review";
+  const placeholder = yourTurn ? "返事や指示を書いてください" : "追加の指示(任意)";
+  return html`<section class="block"><h3>${yourTurn ? "返事して再開" : "自走させる"}</h3>
+<form class="stack" data-post="/t/${task.id}/run">
+  <textarea name="message" placeholder="${placeholder}"${yourTurn ? raw(" required") : null}></textarea>
+  <div class="actions"><button class="primary" type="submit"${view.busy ? raw(" disabled") : null}>${yourTurn ? "返事して再開" : "自走させる"}</button>
+  ${view.busy ? html`<span class="quiet">別のタスクが自走中です(同時に1つだけ)。</span>` : null}</div>
+</form>${log ? html`<details><summary class="quiet">前回の自走の記録</summary>${log}</details>` : null}</section>`;
+}
+
+export function renderTask(task: Task, now: Date = new Date(), view: TaskView = { running: false, busy: false, log: "" }): string {
   const buttons = STATUSES.map(
     (s) => html`<button type="button" data-status="${s}" aria-pressed="${s === task.status ? "true" : "false"}" class="s-${s}">${STATUS_LABEL[s]}</button>`,
   );
@@ -144,6 +219,7 @@ export function renderTask(task: Task, now: Date = new Date()): string {
     `${task.title} · workbench`,
     html`<header><h1>${task.title}</h1><a class="quiet" href="/">一覧へ</a></header>
 <div class="row">${badge(task.status)}<span class="quiet">${projectLabel(task.project)} · ${task.id} · 更新 ${ago(task.updated, now)}</span></div>
+${runSection(task, view)}
 <section class="block"><h3>目的</h3><p class="pre">${task.goal}</p></section>
 <section class="block"><h3>完了条件</h3><p class="pre">${task.done}</p></section>
 <section class="block"><h3>状態を変える</h3><form class="status">${buttons}</form></section>

@@ -1,7 +1,8 @@
 import { appendFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { blockMessage, needsYou } from "./guard.ts";
-import { insideWorkbench, wbHome } from "./paths.ts";
+import { insideWorkbench } from "./paths.ts";
 import { fingerprint, gitRoot, loadSession, roleOf, saveSession, type SessionRecord } from "./session.ts";
 import { loadTask, STATUS_LABEL, type Task } from "./task.ts";
 import { nowIso } from "./time.ts";
@@ -21,8 +22,9 @@ export type HookResult =
 
 export const MAX_STOP_BLOCKS = 3;
 
-function wbBin(): string {
-  return join(wbHome(), "wb", "bin");
+/** wb コマンドの置き場所。記録の置き場所(WB_HOME)ではなく、このコード自体の場所から求める。 */
+export function wbBin(): string {
+  return join(dirname(fileURLToPath(import.meta.url)), "..", "bin");
 }
 
 function projectOf(cwd: string): string | null {

@@ -1,9 +1,12 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
+import {
+  currentRun, listProjects, readRunLog, runLogStamp, spawnRun, stopRun, type ActiveRun,
+} from "./launch.ts";
 import { tasksDir } from "./paths.ts";
 import { renderList, renderTask } from "./render.ts";
-import { addProgress, listTasks, loadTask, parseStatus, sortForList, WbError } from "./task.ts";
+import { addProgress, createTask, listTasks, loadTask, parseStatus, sortForList, WbError } from "./task.ts";
 
 /**
  * ローカル専用の画面。安全のため:
@@ -13,16 +16,27 @@ import { addProgress, listTasks, loadTask, parseStatus, sortForList, WbError } f
  */
 export const HOST = "127.0.0.1";
 
+/** 自走の起動と停止。テストでは差し替える。 */
+export interface Launcher {
+  current(): ActiveRun | null;
+  start(taskId: string, message?: string): void;
+  stop(run: ActiveRun): void;
+}
+
+export const defaultLauncher: Launcher = { current: currentRun, start: spawnRun, stop: stopRun };
+
 function allowedHost(header: string | undefined, port: number): boolean {
   return header === `127.0.0.1:${port}` || header === `localhost:${port}`;
 }
 
-/** タスクの記録が変わると値が変わる。画面の自動更新に使う。 */
-export function stamp(): string {
-  if (!existsSync(tasksDir())) return "0";
+/** タスクの記録か自走の状態が変わると値が変わる。画面の自動更新に使う。 */
+export function stamp(launcher: Launcher = defaultLauncher): string {
+  const run = launcher.current();
+  const runPart = run ? `${run.task}:${runLogStamp(run.task)}` : "idle";
+  if (!existsSync(tasksDir())) return `0|${runPart}`;
   const files = readdirSync(tasksDir()).filter((f) => f.endsWith(".md"));
   const latest = files.reduce((max, f) => Math.max(max, statSync(join(tasksDir(), f)).mtimeMs), 0);
-  return `${files.length}:${latest}`;
+  return `${files.length}:${latest}|${runPart}`;
 }
 
 function send(res: ServerResponse, status: number, body: string, type = "text/plain; charset=utf-8"): void {
@@ -35,7 +49,7 @@ function send(res: ServerResponse, status: number, body: string, type = "text/pl
   res.end(body);
 }
 
-async function readBody(req: IncomingMessage): Promise<string> {
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
@@ -43,38 +57,78 @@ async function readBody(req: IncomingMessage): Promise<string> {
     if (size > 16_384) throw new WbError("リクエストが大きすぎます。");
     chunks.push(chunk as Buffer);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  const value: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new WbError("JSON のオブジェクトを送ってください。");
+  return value as Record<string, unknown>;
 }
 
-export async function handle(req: IncomingMessage, res: ServerResponse, port: number): Promise<void> {
+function field(body: Record<string, unknown>, key: string): string {
+  const value = body[key];
+  return typeof value === "string" ? value : "";
+}
+
+function startRun(launcher: Launcher, taskId: string, message: string): void {
+  const running = launcher.current();
+  if (running) throw new WbError(`タスク ${running.task} が自走中です。同時に自走できるのは1つだけです。`);
+  const trimmed = message.replace(/\s*\n\s*/g, " ").trim();
+  if (trimmed) launcher.start(taskId, trimmed);
+  else launcher.start(taskId);
+}
+
+export async function handle(req: IncomingMessage, res: ServerResponse, port: number, launcher: Launcher = defaultLauncher): Promise<void> {
   if (!allowedHost(req.headers.host, port)) return send(res, 403, "このサーバーはローカルからのみ使えます。");
   const url = new URL(req.url ?? "/", `http://${HOST}:${port}`);
   const path = url.pathname;
   const isApi = path.startsWith("/api/") || req.method !== "GET";
   if (isApi && req.headers["x-wb"] !== "1") return send(res, 403, "X-WB ヘッダが必要です。");
+  const json = "application/json; charset=utf-8";
+  const htmlType = "text/html; charset=utf-8";
 
   try {
     if (req.method === "GET" && path === "/") {
-      return send(res, 200, renderList(sortForList(listTasks())), "text/html; charset=utf-8");
+      const running = launcher.current()?.task ?? null;
+      return send(res, 200, renderList(sortForList(listTasks()), new Date(), { projects: listProjects(), running }), htmlType);
     }
-    if (req.method === "GET" && path === "/api/stamp") return send(res, 200, stamp());
-    if (req.method === "GET" && path === "/api/tasks") {
-      return send(res, 200, JSON.stringify(sortForList(listTasks())), "application/json; charset=utf-8");
+    if (req.method === "GET" && path === "/api/stamp") return send(res, 200, stamp(launcher));
+    if (req.method === "GET" && path === "/api/tasks") return send(res, 200, JSON.stringify(sortForList(listTasks())), json);
+    if (req.method === "POST" && path === "/tasks") {
+      const body = await readJson(req);
+      const project = field(body, "project");
+      if (!listProjects().includes(project)) throw new WbError(`知らないプロジェクトです: ${project}`);
+      const task = createTask({
+        title: field(body, "title"), goal: field(body, "goal"), done: field(body, "done"), project, status: "todo",
+      });
+      if (body.run === true) startRun(launcher, task.id, "");
+      return send(res, 200, JSON.stringify({ redirect: `/t/${task.id}` }), json);
     }
-    const detail = /^\/t\/([0-9]{8}-[0-9a-f]{4})(\/status)?$/.exec(path);
+
+    const detail = /^\/t\/([0-9]{8}-[0-9a-f]{4})(?:\/(status|run|stop))?$/.exec(path);
     if (detail?.[1]) {
       const id = detail[1];
-      if (req.method === "GET" && !detail[2]) {
-        return send(res, 200, renderTask(loadTask(id)), "text/html; charset=utf-8");
+      const action = detail[2];
+      if (req.method === "GET" && !action) {
+        const running = launcher.current();
+        const view = { running: running?.task === id, busy: running !== null, log: readRunLog(id) };
+        return send(res, 200, renderTask(loadTask(id), new Date(), view), htmlType);
       }
-      if (req.method === "POST" && detail[2]) {
-        const body = JSON.parse(await readBody(req)) as { status?: unknown };
-        const status = parseStatus(String(body.status ?? ""));
+      if (req.method === "POST" && action === "status") {
+        const status = parseStatus(field(await readJson(req), "status"));
         const task = loadTask(id);
-        if (task.status !== status) {
-          addProgress(task, { text: `画面から状態を ${status} に変更`, session: null, status });
-        }
-        return send(res, 200, "ok");
+        if (task.status !== status) addProgress(task, { text: `画面から状態を ${status} に変更`, session: null, status });
+        return send(res, 200, "{}", json);
+      }
+      if (req.method === "POST" && action === "run") {
+        const body = await readJson(req);
+        if (loadTask(id).status === "done") throw new WbError("完了したタスクは自走できません。先に状態を変えてください。");
+        startRun(launcher, id, field(body, "message"));
+        return send(res, 200, "{}", json);
+      }
+      if (req.method === "POST" && action === "stop") {
+        const running = launcher.current();
+        if (running?.task !== id) throw new WbError("このタスクは自走していません。");
+        launcher.stop(running);
+        addProgress(loadTask(id), { text: "あなた: 画面から自走を止めた", session: null, status: "waiting" });
+        return send(res, 200, "{}", json);
       }
     }
     return send(res, 404, "見つかりません。");
@@ -85,11 +139,11 @@ export async function handle(req: IncomingMessage, res: ServerResponse, port: nu
   }
 }
 
-export function startServer(port: number): Promise<{ server: Server; port: number }> {
+export function startServer(port: number, launcher: Launcher = defaultLauncher): Promise<{ server: Server; port: number }> {
   return new Promise((resolve, reject) => {
     const server = createServer((req, res) => {
       const actual = (server.address() as { port: number }).port;
-      handle(req, res, actual).catch((error: unknown) => {
+      handle(req, res, actual, launcher).catch((error: unknown) => {
         console.error(error);
         if (!res.headersSent) send(res, 500, "サーバーでエラーが起きました。");
       });

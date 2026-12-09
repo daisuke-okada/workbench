@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { currentRun, lockPath } from "./launch.ts";
 import { dataDir, wbHome } from "./paths.ts";
 import { fingerprint, gitRoot, loadSession, saveSession, type Handoff, type SessionRecord } from "./session.ts";
 import { addProgress, linkSession, loadTask, WbError, type Task } from "./task.ts";
@@ -164,20 +165,11 @@ function saveRunState(taskId: string, state: RunState): void {
 
 /** 自走は同時に1つだけ。動いているプロセスが持つロックがあれば始めない。 */
 function acquireLock(taskId: string): () => void {
-  const path = join(dataDir(), "run.lock");
-  if (existsSync(path)) {
-    const held = JSON.parse(readFileSync(path, "utf8")) as { pid: number; task: string };
-    let alive = true;
-    try {
-      process.kill(held.pid, 0);
-    } catch {
-      alive = false;
-    }
-    if (alive) throw new WbError(`タスク ${held.task} が自走中です(pid ${held.pid})。同時に自走できるのは1つだけです。`);
-  }
+  const held = currentRun();
+  if (held) throw new WbError(`タスク ${held.task} が自走中です(pid ${held.pid})。同時に自走できるのは1つだけです。`);
   mkdirSync(dataDir(), { recursive: true });
-  writeFileSync(path, JSON.stringify({ pid: process.pid, task: taskId }));
-  return () => rmSync(path, { force: true });
+  writeFileSync(lockPath(), JSON.stringify({ pid: process.pid, task: taskId }));
+  return () => rmSync(lockPath(), { force: true });
 }
 
 // ---- プロンプト ----

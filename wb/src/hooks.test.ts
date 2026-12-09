@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { main } from "./cli.ts";
-import { MAX_STOP_BLOCKS, sessionStart, stop } from "./hooks.ts";
+import { MAX_STOP_BLOCKS, sessionStart, stop, wbBin } from "./hooks.ts";
 import { loadSession } from "./session.ts";
 import { listTasks } from "./task.ts";
 
@@ -97,6 +97,7 @@ test("SessionStart はセッション ID と PATH を環境ファイルに書き
   const envFile = join(home, "env");
   const result = sessionStart(input(), envFile);
   assert.match(readFileSync(envFile, "utf8"), /export WB_SESSION_ID='s1'/);
+  assert.ok(existsSync(join(wbBin(), "wb")), "記録の置き場所を変えても、wb コマンドの場所は変わらない");
   assert.match(result.kind === "allow" ? (result.context ?? "") : "", /タスク .*「デモ」/);
   assert.equal(listTasks()[0]?.sessions[0], "s1");
 });
