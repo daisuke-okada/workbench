@@ -175,10 +175,12 @@ function acquireLock(taskId: string): () => void {
 // ---- プロンプト ----
 
 function firstPrompt(task: Task, message: string | undefined): string {
+  const history = task.log.slice(-8).map((e) => `- ${e.at.slice(0, 16).replace("T", " ")} ${e.text}`);
   return [
     `タスク ${task.id}「${task.title}」を進めてください。`,
     `目的: ${task.goal}`,
     `完了条件: ${task.done}`,
+    ...(task.log.length > 1 ? ["これまでの経緯(古い順。前の作業は別のセッションで行われた):", ...history] : []),
     ...(message ? [`あなたからの指示: ${message}`] : []),
     "区切りごとに wb progress で進捗を書いてください。止まってよいのは、wb progress --status waiting か --status review で「あなたの番」を宣言したときだけです。",
   ].join("\n");
@@ -265,8 +267,9 @@ function runLocked(options: RunOptions, deps: RunDeps): RunOutcome {
   const cwd = projectDir(task);
   if (!existsSync(cwd)) throw new WbError(`プロジェクトのフォルダがありません: ${cwd}`);
 
+  // claude のセッションは作業フォルダごとに保存されるので、プロジェクトを移したタスクは新しいセッションで始める
   const state = loadRunState(task.id);
-  let resume = state !== null && loadSession(state.worker) !== null;
+  let resume = state !== null && loadSession(state.worker)?.cwd === cwd;
   const worker = resume && state ? state.worker : deps.newId();
   if (!resume) {
     saveSession(newRecord(worker, cwd, task, "worker"));
@@ -274,7 +277,9 @@ function runLocked(options: RunOptions, deps: RunDeps): RunOutcome {
     saveRunState(task.id, { worker });
   }
 
-  let message = resume ? (options.message ? `あなたからの返事です: ${options.message}` : "続けてください。") : firstPrompt(task, options.message);
+  let message = resume
+    ? (options.message ? `あなたからの返事です: ${options.message}` : "続けてください。")
+    : firstPrompt(task, options.message);
   task = addProgress(task, {
     text: options.message ? `あなた: ${options.message}` : "wb run で自走を開始",
     session: null,

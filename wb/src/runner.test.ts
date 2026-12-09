@@ -172,6 +172,25 @@ test("完了条件はあなたが変えられ、変えた記録が残る", () =>
   assert.throws(() => quiet(() => main(["task", "edit", task.id])), WbError);
 });
 
+test("プロジェクトを移したタスクは、新しいセッションで経緯を渡して始める", () => {
+  const task = makeTask();
+  const first = fakeDeps([{ handoff: "waiting" }], []);
+  run({ taskId: task.id }, first.deps);
+
+  const moved = join(home, "apps", "moved");
+  mkdirSync(moved, { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: moved });
+  quiet(() => main(["task", "edit", task.id, "--project", "apps/moved"]));
+
+  const second = fakeDeps([{ handoff: "review" }], []);
+  run({ taskId: task.id, message: "続きをお願い" }, second.deps);
+  const args = second.calls[0]?.args ?? [];
+  assert.ok(args.includes("--session-id"), "移したあとは --resume しない");
+  assert.match(args[1] ?? "", /これまでの経緯/);
+  assert.match(args[1] ?? "", /プロジェクトを「apps\/moved」に変更/);
+  assert.match(args[1] ?? "", /あなたからの指示: 続きをお願い/);
+});
+
 test("自走は同時に1つだけ", () => {
   const task = makeTask();
   mkdirSync(join(home, ".workbench"), { recursive: true });
