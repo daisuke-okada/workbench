@@ -126,12 +126,12 @@ test("画面から自走を止めると、記録に残してあなたの番に�
 
 test("詳細画面は、自走中なら止めるボタン、あなたの番なら返事欄を出す", () => {
   const task = make("waiting");
-  const runningPage = renderTask(task, new Date(), { running: true, busy: true, log: "実働を起動 <b>", mockups: null });
+  const runningPage = renderTask(task, new Date(), { running: true, busy: true, log: "実働を起動 <b>", mockups: null, pending: [] });
   assert.ok(runningPage.includes("止める"));
   assert.ok(runningPage.includes("実働を起動 &lt;b&gt;"));
-  const replyPage = renderTask(task, new Date(), { running: false, busy: false, log: "", mockups: null });
+  const replyPage = renderTask(task, new Date(), { running: false, busy: false, log: "", mockups: null, pending: [] });
   assert.ok(replyPage.includes("返事して再開"));
-  const busyPage = renderTask(make(), new Date(), { running: false, busy: true, log: "", mockups: null });
+  const busyPage = renderTask(make(), new Date(), { running: false, busy: true, log: "", mockups: null, pending: [] });
   assert.ok(busyPage.includes("別のタスクが自走中です"));
 });
 

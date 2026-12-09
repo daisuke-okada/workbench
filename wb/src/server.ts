@@ -4,7 +4,10 @@ import { join } from "node:path";
 import {
   createProject, currentRun, listProjects, listTemplates, readRunLog, runLogStamp, spawnRun, stopRun, type ActiveRun,
 } from "./launch.ts";
+import { addComment, commentLines, commentsSince } from "./comments.ts";
 import { listMockups, readMockupFile } from "./mockup.ts";
+import { PICK_SCRIPT } from "./pick.ts";
+import { loadRunState } from "./runner.ts";
 import { tasksDir } from "./paths.ts";
 import { NEW_PROJECT, renderList, renderTask } from "./render.ts";
 import { addProgress, createTask, listTasks, loadTask, parseStatus, sortForList, WbError } from "./task.ts";
@@ -52,10 +55,29 @@ function send(res: ServerResponse, status: number, body: string, type = "text/pl
   res.end(body);
 }
 
+const PICK_PATH = "/__wb/pick.js";
+
+/** 画面から「場所を指す」ためのスクリプトを、モックアップの HTML の最後に差し込む。 */
+export function withPickScript(source: string): string {
+  const tag = `<script src="${PICK_PATH}"></script>`;
+  const end = source.toLowerCase().lastIndexOf("</body>");
+  return end === -1 ? source + tag : source.slice(0, end) + tag + source.slice(end);
+}
+
 /** モックアップ用のポートの処理。GET でモックアップのファイルを返すだけ。外への通信は CSP で止める。 */
 export function handleMockup(req: IncomingMessage, res: ServerResponse, port: number, mainPort: number): void {
   if (!allowedHost(req.headers.host, port)) return send(res, 403, "このサーバーはローカルからのみ使えます。");
   const path = new URL(req.url ?? "/", `http://${HOST}:${port}`).pathname;
+  const headers = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy":
+      `default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self'; form-action 'none'; frame-ancestors http://${HOST}:${mainPort} http://localhost:${mainPort}`,
+  };
+  if (req.method === "GET" && path === PICK_PATH) {
+    res.writeHead(200, { ...headers, "Content-Type": "text/javascript; charset=utf-8" });
+    return void res.end(PICK_SCRIPT);
+  }
   const match = /^\/t\/([0-9]{8}-[0-9a-f]{4})\/(.+)$/.exec(path);
   if (req.method !== "GET" || !match?.[1] || !match[2]) return send(res, 404, "見つかりません。");
   let file: { body: Buffer; type: string } | null = null;
@@ -65,14 +87,8 @@ export function handleMockup(req: IncomingMessage, res: ServerResponse, port: nu
     if (!(error instanceof WbError || error instanceof URIError)) throw error;
   }
   if (!file) return send(res, 404, "見つかりません。");
-  res.writeHead(200, {
-    "Content-Type": file.type,
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
-    "Content-Security-Policy":
-      `default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self'; form-action 'none'; frame-ancestors http://${HOST}:${mainPort} http://localhost:${mainPort}`,
-  });
-  res.end(file.body);
+  res.writeHead(200, { ...headers, "Content-Type": file.type });
+  res.end(file.type.startsWith("text/html") ? withPickScript(file.body.toString("utf8")) : file.body);
 }
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -140,7 +156,7 @@ export async function handle(
       return send(res, 200, JSON.stringify({ redirect: `/t/${task.id}` }), json);
     }
 
-    const detail = /^\/t\/([0-9]{8}-[0-9a-f]{4})(?:\/(status|run|stop))?$/.exec(path);
+    const detail = /^\/t\/([0-9]{8}-[0-9a-f]{4})(?:\/(status|run|stop|comment))?$/.exec(path);
     if (detail?.[1]) {
       const id = detail[1];
       const action = detail[2];
@@ -149,13 +165,19 @@ export async function handle(
         const task = loadTask(id);
         const mockupBase = mockupPort === null ? null : `http://${HOST}:${mockupPort}/t/${id}/`;
         const mockups = mockupBase ? { base: mockupBase, files: listMockups(task.project) } : null;
-        const view = { running: running?.task === id, busy: running !== null, log: readRunLog(id), mockups };
+        const pending = commentLines(commentsSince(task, loadRunState(id)?.seen));
+        const view = { running: running?.task === id, busy: running !== null, log: readRunLog(id), mockups, pending };
         return send(res, 200, renderTask(task, new Date(), view), htmlType, mockupPort === null ? "'none'" : `http://${HOST}:${mockupPort}`);
       }
       if (req.method === "POST" && action === "status") {
         const status = parseStatus(field(await readJson(req), "status"));
         const task = loadTask(id);
         if (task.status !== status) addProgress(task, { text: `画面から状態を ${status} に変更`, session: null, status });
+        return send(res, 200, "{}", json);
+      }
+      if (req.method === "POST" && action === "comment") {
+        const body = await readJson(req);
+        addComment(loadTask(id), { file: field(body, "file"), target: field(body, "target"), text: field(body, "text") });
         return send(res, 200, "{}", json);
       }
       if (req.method === "POST" && action === "run") {

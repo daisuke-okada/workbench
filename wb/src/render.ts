@@ -70,6 +70,10 @@ button.primary { font:inherit; font-size:14px; font-weight:600; padding:6px 14px
 button.quietbtn { font:inherit; font-size:13px; padding:5px 12px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--ink); cursor:pointer; }
 button:disabled { opacity:.5; cursor:default; }
 .running { color:var(--doing); font-weight:600; }
+.mockup-wrap { display:grid; grid-template-columns:minmax(0,3fr) minmax(240px,2fr); gap:16px; align-items:start; }
+.mockup-side { position:sticky; top:12px; }
+@media (max-width: 760px) { .mockup-wrap { grid-template-columns:1fr; } .mockup-side { position:static; } }
+ul.pending { margin:4px 0 0; padding-left:20px; font-size:13px; }
 iframe.mockup { display:block; width:100%; height:760px; border:1px solid var(--line); border-radius:8px; background:#fff; margin:4px 0 8px; }
 pre.runlog { background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:10px; font-size:12px; line-height:1.5; white-space:pre-wrap; max-height:320px; overflow:auto; margin:8px 0 0; }
 details.new { margin: 0 0 8px; } details.new summary { cursor:pointer; font-weight:600; }
@@ -114,6 +118,28 @@ for (const f of document.querySelectorAll('form[data-post]')) {
     if (!r.ok) { alert(await r.text()); buttons.forEach((b) => { b.disabled = false; }); return; }
     const data = await r.json().catch(() => ({}));
     if (data.redirect) location.href = data.redirect; else location.reload();
+  });
+}
+const frame = document.querySelector('iframe.mockup');
+const commentForm = document.querySelector('form[data-comment]');
+if (frame && commentForm) {
+  const origin = new URL(frame.src).origin;
+  const label = commentForm.querySelector('[data-target-label]');
+  const pick = commentForm.querySelector('[data-pick]');
+  const initial = label.textContent;
+  pick.addEventListener('click', () => {
+    frame.contentWindow.postMessage({ wb: 'pick' }, origin);
+    label.textContent = 'モックアップの中で、コメントしたい場所をクリックしてください';
+  });
+  addEventListener('message', (e) => {
+    if (e.origin !== origin || !e.data || e.data.wb !== 'picked') return;
+    commentForm.elements.target.value = String(e.data.target || '');
+    commentForm.elements.file.value = String(e.data.file || commentForm.elements.file.value);
+    label.textContent = '対象: ' + commentForm.elements.file.value + ' の ' + commentForm.elements.target.value;
+    commentForm.elements.text.focus();
+  });
+  frame.addEventListener('load', () => {
+    if (!commentForm.elements.target.value) label.textContent = initial;
   });
 }
 for (const b of document.querySelectorAll('[data-status]')) {
@@ -163,6 +189,8 @@ export interface TaskView {
   log: string;
   /** プロジェクトの mockup/ にある HTML(mockup/ からの相対パス)と、それを配信する URL の頭 */
   mockups: { base: string; files: readonly string[] } | null;
+  /** 次の自走で渡す、画面からのコメント */
+  pending: readonly string[];
 }
 
 function card(task: Task, now: Date, running: boolean): Raw {
@@ -227,14 +255,27 @@ ${groups.length ? groups : html`<p class="empty">タスクはまだありませ�
   );
 }
 
-function mockupSection(mockups: TaskView["mockups"]): Raw | null {
+function commentForm(task: Task, file: string, pending: readonly string[]): Raw {
+  return html`<form class="stack comment" data-post="/t/${task.id}/comment" data-comment>
+  <input type="hidden" name="file" value="${file}"><input type="hidden" name="target" value="">
+  <div class="actions"><button type="button" class="quietbtn" data-pick>場所を指す</button>
+  <span class="quiet" data-target-label>モックアップの中をクリックすると、その場所へのコメントになります(指さなければ全体へのコメント)</span></div>
+  <textarea name="text" required placeholder="モックアップへのコメント(何度でも。次に再開するときにまとめて渡します)"></textarea>
+  <div class="actions"><button class="primary" type="submit">コメントする</button></div>
+</form>
+${pending.length ? html`<p class="quiet">次に再開するときに渡すコメント(${pending.length}件)</p><ul class="pending">${pending.map((p) => html`<li>${p.replace(/^- /, "")}</li>`)}</ul>` : null}`;
+}
+
+function mockupSection(task: Task, mockups: TaskView["mockups"], pending: readonly string[]): Raw | null {
   const first = mockups?.files[0];
   if (!mockups || !first) return null;
   const href = (file: string) => mockups.base + file.split("/").map(encodeURIComponent).join("/");
   const links = mockups.files.map((f) => html`<a href="${href(f)}" target="mockup">${f}</a>`);
   return html`<section class="block"><h3>モックアップ</h3>
+<div class="mockup-wrap"><div>
 <iframe class="mockup" name="mockup" src="${href(first)}" sandbox="allow-scripts allow-same-origin allow-forms allow-modals" title="モックアップ"></iframe>
-<div class="actions quiet">${mockups.files.length > 1 ? links : null}<a href="${href(first)}" target="_blank" rel="noopener">別のタブで開く</a></div></section>`;
+<div class="actions quiet">${mockups.files.length > 1 ? links : null}<a href="${href(first)}" target="_blank" rel="noopener">別のタブで開く</a></div>
+</div><div class="mockup-side">${commentForm(task, first, pending)}</div></div></section>`;
 }
 
 function runSection(task: Task, view: TaskView): Raw {
@@ -246,16 +287,19 @@ function runSection(task: Task, view: TaskView): Raw {
   }
   if (task.status === "done") return html`<section class="block"><h3>自走</h3><p class="quiet">完了したタスクです。</p></section>`;
   const yourTurn = task.status === "waiting" || task.status === "review";
-  const placeholder = yourTurn ? "返事や指示を書いてください" : "追加の指示(任意)";
+  const hasComments = view.pending.length > 0;
+  const placeholder = yourTurn
+    ? (hasComments ? `返事や指示(空でも、コメント${view.pending.length}件を渡して再開します)` : "返事や指示を書いてください")
+    : "追加の指示(任意)";
   return html`<section class="block"><h3>${yourTurn ? "返事して再開" : "自走させる"}</h3>
 <form class="stack" data-post="/t/${task.id}/run">
-  <textarea name="message" placeholder="${placeholder}"${yourTurn ? raw(" required") : null}></textarea>
+  <textarea name="message" placeholder="${placeholder}"${yourTurn && !hasComments ? raw(" required") : null}></textarea>
   <div class="actions"><button class="primary" type="submit"${view.busy ? raw(" disabled") : null}>${yourTurn ? "返事して再開" : "自走させる"}</button>
   ${view.busy ? html`<span class="quiet">別のタスクが自走中です(同時に1つだけ)。</span>` : null}</div>
 </form>${log ? html`<details><summary class="quiet">前回の自走の記録</summary>${log}</details>` : null}</section>`;
 }
 
-export function renderTask(task: Task, now: Date = new Date(), view: TaskView = { running: false, busy: false, log: "", mockups: null }): string {
+export function renderTask(task: Task, now: Date = new Date(), view: TaskView = { running: false, busy: false, log: "", mockups: null, pending: [] }): string {
   const buttons = STATUSES.map(
     (s) => html`<button type="button" data-status="${s}" aria-pressed="${s === task.status ? "true" : "false"}" class="s-${s}">${STATUS_LABEL[s]}</button>`,
   );
@@ -269,7 +313,7 @@ export function renderTask(task: Task, now: Date = new Date(), view: TaskView = 
     html`<header><h1>${task.title}</h1><a class="quiet" href="/">一覧へ</a></header>
 <div class="row">${badge(task.status)}<span class="quiet">${projectLabel(task.project)} · ${task.id} · 更新 ${ago(task.updated, now)}</span></div>
 ${runSection(task, view)}
-${mockupSection(view.mockups)}
+${mockupSection(task, view.mockups, view.pending)}
 <section class="block"><h3>目的</h3><p class="pre">${task.goal}</p></section>
 <section class="block"><h3>完了条件</h3><p class="pre">${task.done}</p></section>
 <section class="block"><h3>状態を変える</h3><form class="status">${buttons}</form></section>

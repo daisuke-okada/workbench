@@ -1,3 +1,4 @@
+import { addComment } from "./comments.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -189,6 +190,22 @@ test("プロジェクトを移したタスクは、新しいセッションで�
   assert.match(args[1] ?? "", /これまでの経緯/);
   assert.match(args[1] ?? "", /プロジェクトを「apps\/moved」に変更/);
   assert.match(args[1] ?? "", /あなたからの指示: 続きをお願い/);
+});
+
+test("画面で付いたコメントは、次の再開で一度だけ渡す", () => {
+  const task = makeTask();
+  const { deps, calls } = fakeDeps([{ handoff: "waiting" }, { handoff: "waiting" }, { handoff: "waiting" }], []);
+  run({ taskId: task.id }, deps);
+  addComment(loadTask(task.id), { file: "index.html", target: "「追加」", text: "ボタンを大きく" });
+
+  run({ taskId: task.id, message: "見ました" }, deps);
+  const prompt = calls[2]?.args[1] ?? "";
+  assert.match(prompt, /あなたからの返事です: 見ました/);
+  assert.match(prompt, /画面でもらったコメント/);
+  assert.match(prompt, /- index\.html の 「追加」: ボタンを大きく/);
+
+  run({ taskId: task.id }, deps);
+  assert.doesNotMatch(calls[4]?.args[1] ?? "", /画面でもらったコメント/, "渡したコメントは繰り返さない");
 });
 
 test("自走は同時に1つだけ", () => {

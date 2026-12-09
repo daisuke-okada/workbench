@@ -128,7 +128,8 @@ test("プロジェクトの mockup/ をタスクページに埋め込み、別�
   const mock = (path: string) => call(`/t/${task.id}/${path}`, { port: mockupPort });
   const file = await mock("index.html");
   assert.equal(file.status, 200);
-  assert.equal(file.body, "<p>試作</p>");
+  assert.equal(file.body, '<p>試作</p><script src="/__wb/pick.js"></script>', "場所を指すためのスクリプトを差し込む");
+  assert.equal((await call("/__wb/pick.js", { port: mockupPort })).status, 200);
   assert.equal((await mock("sub/two.html")).status, 200);
   for (const bad of ["../secret.txt", "..%2Fsecret.txt", "notes.txt", "link.html", "missing.html", "%E0%A4%A"]) {
     assert.equal((await mock(bad)).status, 404, bad);
@@ -141,4 +142,21 @@ test("プロジェクトの mockup/ をタスクページに埋め込み、別�
 test("モックアップがなければ欄を出さない", async () => {
   const task = createTask({ title: "試作なし", goal: "g", done: "d", project: "apps/none", status: "todo" });
   assert.ok(!(await call(`/t/${task.id}`)).body.includes("<iframe"));
+});
+
+test("モックアップへのコメントは進捗に残り、次の再開で渡すものとして画面に出る", async () => {
+  mkdirSync(join(home, "apps", "demo", "mockup"), { recursive: true });
+  writeFileSync(join(home, "apps", "demo", "mockup", "index.html"), "<body><p>試作</p></body>");
+  const task = createTask({ title: "試作", goal: "g", done: "d", project: "apps/demo", status: "waiting" });
+
+  const headers = { "X-WB": "1" };
+  const body = JSON.stringify({ file: "index.html", target: "「燃えるゴミ出し」", text: "曜日を\n大きく" });
+  assert.equal((await call(`/t/${task.id}/comment`, { method: "POST", headers, body })).status, 200);
+  assert.equal((await call(`/t/${task.id}/comment`, { method: "POST", headers, body: '{"text":"  "}' })).status, 400);
+
+  assert.equal(loadTask(task.id).log.at(-1)?.text, "あなた: [コメント] index.html の 「燃えるゴミ出し」: 曜日を 大きく");
+  assert.equal(loadTask(task.id).status, "waiting", "コメントでは状態を変えない");
+  const page = (await call(`/t/${task.id}`)).body;
+  assert.ok(page.includes("次に再開するときに渡すコメント(1件)"));
+  assert.ok(page.includes("data-pick"));
 });

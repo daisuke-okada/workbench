@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { currentRun, lockPath } from "./launch.ts";
 import { dataDir, projectDir } from "./paths.ts";
 import { fingerprint, gitRoot, loadSession, saveSession, type Handoff, type SessionRecord } from "./session.ts";
+import { commentLines, commentsSince } from "./comments.ts";
 import { addProgress, linkSession, loadTask, WbError, type Task } from "./task.ts";
 import { nowIso } from "./time.ts";
 
@@ -147,13 +148,15 @@ export const defaultDeps: RunDeps = {
 
 interface RunState {
   worker: string;
+  /** 前回の自走が終わったときの進捗の件数。これより後に画面で付いたコメントを次の自走で渡す */
+  seen?: number;
 }
 
 function runsDir(): string {
   return join(dataDir(), "runs");
 }
 
-function loadRunState(taskId: string): RunState | null {
+export function loadRunState(taskId: string): RunState | null {
   const path = join(runsDir(), `${taskId}.json`);
   return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as RunState) : null;
 }
@@ -191,7 +194,7 @@ const NUDGE =
   "人にしか決められないことがあるなら wb progress --status waiting、完了したなら --status review で宣言してください。";
 
 function humanWords(task: Task): string[] {
-  const words = task.log.filter((e) => e.session === null && e.text.startsWith("あなた:")).slice(-5);
+  const words = task.log.filter((e) => e.session === null && e.text.startsWith("あなた:")).slice(-10);
   return words.length ? words.map((e) => `- ${e.text.replace(/^あなた:\s*/, "")}`) : ["- (なし)"];
 }
 
@@ -270,12 +273,15 @@ function runLocked(options: RunOptions, deps: RunDeps): RunOutcome {
   if (!resume) {
     saveSession(newRecord(worker, cwd, task, "worker"));
     task = linkSession(task, worker);
-    saveRunState(task.id, { worker });
+    saveRunState(task.id, state?.seen === undefined ? { worker } : { worker, seen: state.seen });
   }
 
+  const comments = commentsSince(task, state?.seen);
+  const commentPart = comments.length ? ["画面でもらったコメント(古い順):", ...commentLines(comments)] : [];
   let message = resume
-    ? (options.message ? `あなたからの返事です: ${options.message}` : "続けてください。")
-    : firstPrompt(task, options.message);
+    ? [options.message ? `あなたからの返事です: ${options.message}` : "続けてください。", ...commentPart].join("\n")
+    : [firstPrompt(task, options.message), ...commentPart].join("\n");
+  const markSeen = () => saveRunState(task.id, { worker, seen: loadTask(task.id).log.length });
   task = addProgress(task, {
     text: options.message ? `あなた: ${options.message}` : "wb run で自走を開始",
     session: null,
@@ -287,6 +293,7 @@ function runLocked(options: RunOptions, deps: RunDeps): RunOutcome {
     addProgress(loadTask(task.id), { text, session: null, status: "waiting" });
     deps.notify(`${task.title}: ${text}`);
     deps.log(text);
+    markSeen();
     return "limit";
   };
 
@@ -320,6 +327,7 @@ function runLocked(options: RunOptions, deps: RunDeps): RunOutcome {
         addProgress(loadTask(task.id), { text: `監視: 承認。${verdict.reason}`, session: null, status });
         deps.notify(`${task.title}: あなたの番です(${status === "waiting" ? "返事待ち" : "確認待ち"})`);
         deps.log(`あなたの番です: ${verdict.reason}`);
+        markSeen();
         return "user";
       }
       if (sendbacks >= maxSendbacks) return stopHere(`差し戻しが${maxSendbacks}回続いたので止めました。最後の指摘: ${verdict.reason}`);
