@@ -13,9 +13,10 @@ if need node "volta install node@22 など、Node 22.18 以上を入れてくだ
   step "wb: テスト" npm --prefix wb test --silent
 fi
 step "GitHub ガードのテスト" claude/hooks/test-guard-github
+step "pre-commit のテスト" kit/githooks/test-pre-commit
 if need shellcheck "brew install shellcheck"; then
   step "シェルスクリプトの検査" shellcheck -S warning verify scripts/new scripts/selftest claude/install.sh \
     claude/hooks/stop-verify.sh claude/hooks/refresh-github-orgs claude/hooks/test-guard-github \
-    kit/githooks/pre-commit wb/bin/wb templates/learn/lean/verify
+    kit/githooks/pre-commit kit/githooks/test-pre-commit wb/bin/wb templates/learn/lean/verify templates/app/ts/verify
 fi
 finish

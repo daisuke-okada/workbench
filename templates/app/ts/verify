@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# 完成したかを判定する。型チェックとテストが通れば合格。
+set -uo pipefail
+cd "$(dirname "$0")" || exit 1
+. .workbench/verify-lib.sh
+
+if need node "Node 22.18 以上を入れてください"; then
+  if [ ! -d node_modules ]; then
+    step "依存を入れる" npm ci --silent
+  fi
+  step "型チェック" npm run --silent typecheck
+  step "テスト" npm test --silent
+fi
+finish

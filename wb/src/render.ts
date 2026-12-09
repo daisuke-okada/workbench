@@ -133,8 +133,16 @@ function badge(status: Status): Raw {
 
 export interface ListView {
   projects: readonly string[];
+  templates: readonly string[];
   running: string | null;
+  /** 作ったばかりのプロジェクト。新しいタスクの欄で選んだ状態にする */
+  selected?: string | null;
 }
+
+const TEMPLATE_LABEL: Record<string, string> = {
+  "app/ts": "アプリ(TypeScript)",
+  "learn/lean": "学習(Lean)",
+};
 
 export interface TaskView {
   /** このタスクが自走中 */
@@ -162,8 +170,10 @@ const GROUPS: readonly { title: string; statuses: readonly Status[] }[] = [
 ];
 
 function newTaskForm(view: ListView): Raw {
-  const options = view.projects.map((p) => html`<option value="${p}">${projectLabel(p)}</option>`);
-  return html`<details class="new"${view.projects.length > 0 ? null : raw(" hidden")}><summary>新しいタスク</summary>
+  const options = view.projects.map(
+    (p) => html`<option value="${p}"${p === view.selected ? raw(" selected") : null}>${projectLabel(p)}</option>`,
+  );
+  return html`<details class="new"${view.selected ? raw(" open") : null}><summary>新しいタスク</summary>
 <section class="block"><form class="stack" data-post="/tasks">
   <label>題<input type="text" name="title" required placeholder="例: 家計簿アプリの入力画面を作る"></label>
   <label>目的<input type="text" name="goal" required placeholder="何のためにやるか"></label>
@@ -174,7 +184,18 @@ function newTaskForm(view: ListView): Raw {
 </form></section></details>`;
 }
 
-export function renderList(tasks: Task[], now: Date = new Date(), view: ListView = { projects: [], running: null }): string {
+function newProjectForm(view: ListView): Raw {
+  const options = view.templates.map((t) => html`<option value="${t}">${TEMPLATE_LABEL[t] ?? t}</option>`);
+  return html`<details class="new"><summary>新しいプロジェクト</summary>
+<section class="block"><form class="stack" data-post="/projects">
+  <label>雛形<select name="kind">${options}</select></label>
+  <label>名前(英小文字・数字・ハイフン)<input type="text" name="name" required pattern="[a-z][a-z0-9-]*" placeholder="例: kakeibo"></label>
+  <div class="actions"><button class="primary" type="submit">作る</button>
+  <span class="quiet">apps/ か learn/ の下に、./verify 付きで作ります。依存のインストールに少しかかります。</span></div>
+</form></section></details>`;
+}
+
+export function renderList(tasks: Task[], now: Date = new Date(), view: ListView = { projects: [], templates: [], running: null }): string {
   const groups = GROUPS.map((g) => {
     const items = tasks.filter((t) => g.statuses.includes(t.status));
     if (items.length === 0) return null;
@@ -184,6 +205,7 @@ export function renderList(tasks: Task[], now: Date = new Date(), view: ListView
     "workbench",
     html`<header><h1>workbench</h1><span class="quiet">${tasks.length} 件のタスク</span></header>
 ${newTaskForm(view)}
+${newProjectForm(view)}
 ${groups.length ? groups : html`<p class="empty">タスクはまだありません。セッションでファイルを変更すると、エージェントが登録します。</p>`}`,
   );
 }

@@ -2,6 +2,7 @@
 # 雛形から新しいプロジェクトを作る。
 #
 #   scripts/new learn/lean lean-basics   → ~/dev/learn/lean-basics
+#   scripts/new app/ts kakeibo           → ~/dev/apps/kakeibo
 #
 # 種類(learn/lean など)は templates/ の下のフォルダ名。
 # 種類の上の階層に _common があれば、先にそれをコピーしてから重ねる。
@@ -38,11 +39,12 @@ cp -R "$template/." "$target/"
 
 mkdir -p "$target/.workbench"
 cp "$root/kit/verify/lib.sh" "$target/.workbench/verify-lib.sh"
+[ -f "$target/tsconfig.json" ] && cp "$root/kit/tsconfig/tsconfig.base.json" "$target/.workbench/tsconfig.base.json"
 
 # 名前の埋め込み(Lean のパッケージ名などは英数字のみのため、ハイフンを除いた形も用意)
 pascal="$(echo "$name" | awk -F- '{for(i=1;i<=NF;i++) printf toupper(substr($i,1,1)) substr($i,2)}')"
-grep -rl '{{NAME}}' "$target" 2>/dev/null | while read -r f; do
-  sed -e "s/{{NAME}}/$pascal/g" "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+grep -rlE '\{\{(NAME|SLUG)\}\}' "$target" 2>/dev/null | while read -r f; do
+  sed -e "s/{{NAME}}/$pascal/g" -e "s/{{SLUG}}/$name/g" "$f" > "$f.tmp" && mv "$f.tmp" "$f"
 done
 
 cd "$target"
@@ -53,11 +55,21 @@ if [ -f lean-toolchain ] && grep -q ':stable$' lean-toolchain && command -v lean
   [ -n "$version" ] && echo "leanprover/lean4:v$version" > lean-toolchain
 fi
 
+# Node: 依存を入れて package-lock.json を作る(./verify の npm ci が使う)
+if [ -f package.json ]; then
+  npm install --silent --no-audit --no-fund
+fi
+
 git init -q -b main
 mkdir -p .githooks
 cp "$root/kit/githooks/pre-commit" .githooks/pre-commit
 chmod +x .githooks/pre-commit verify
 git config core.hooksPath .githooks
+
+# コミットの作者を noreply にする(全体設定が個人のアドレスでも、公開リポジトリに載せないため)
+identity="$root/kit/git-identity"
+git config user.name "$(sed -n 's/^name=//p' "$identity")"
+git config user.email "$(sed -n 's/^email=//p' "$identity")"
 
 echo "作成しました: $target"
 echo "次: cd $target && ./verify"

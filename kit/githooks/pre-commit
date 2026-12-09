@@ -1,7 +1,21 @@
 #!/usr/bin/env bash
-# コミット前にシークレットが含まれていないか調べる。
-# gitleaks が無い場合は、黙って通さずにコミットを止める。
+# コミット前の検査:
+# 1. 作者のメールアドレスが GitHub の noreply であること(個人のアドレスを公開しないため)
+# 2. シークレットが含まれていないこと(gitleaks。無い場合は黙って通さずに止める)
 set -euo pipefail
+
+email="$(git config user.email || true)"
+case "$email" in
+  *@users.noreply.github.com) ;;
+  *)
+    echo "pre-commit: コミットの作者が noreply アドレスではありません: ${email:-(未設定)}" >&2
+    echo "            公開リポジトリに個人のメールアドレスが載るのを防ぐため、止めています。" >&2
+    echo "            このリポジトリで次を実行してください:" >&2
+    echo "            git config user.email <あなたの ID>+<ユーザー名>@users.noreply.github.com" >&2
+    echo "            (workbench の値は ~/dev/kit/git-identity にあります)" >&2
+    exit 1
+    ;;
+esac
 
 if ! command -v gitleaks >/dev/null 2>&1; then
   echo "pre-commit: gitleaks が見つかりません。brew install gitleaks で入れてください。" >&2

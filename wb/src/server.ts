@@ -2,7 +2,7 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import {
-  currentRun, listProjects, readRunLog, runLogStamp, spawnRun, stopRun, type ActiveRun,
+  createProject, currentRun, listProjects, listTemplates, readRunLog, runLogStamp, spawnRun, stopRun, type ActiveRun,
 } from "./launch.ts";
 import { tasksDir } from "./paths.ts";
 import { renderList, renderTask } from "./render.ts";
@@ -87,10 +87,16 @@ export async function handle(req: IncomingMessage, res: ServerResponse, port: nu
   try {
     if (req.method === "GET" && path === "/") {
       const running = launcher.current()?.task ?? null;
-      return send(res, 200, renderList(sortForList(listTasks()), new Date(), { projects: listProjects(), running }), htmlType);
+      const view = { projects: listProjects(), templates: listTemplates(), running, selected: url.searchParams.get("project") };
+      return send(res, 200, renderList(sortForList(listTasks()), new Date(), view), htmlType);
     }
     if (req.method === "GET" && path === "/api/stamp") return send(res, 200, stamp(launcher));
     if (req.method === "GET" && path === "/api/tasks") return send(res, 200, JSON.stringify(sortForList(listTasks())), json);
+    if (req.method === "POST" && path === "/projects") {
+      const body = await readJson(req);
+      const project = createProject(field(body, "kind"), field(body, "name"));
+      return send(res, 200, JSON.stringify({ redirect: `/?project=${encodeURIComponent(project)}` }), json);
+    }
     if (req.method === "POST" && path === "/tasks") {
       const body = await readJson(req);
       const project = field(body, "project");

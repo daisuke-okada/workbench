@@ -1,0 +1,4 @@
+# 公開リポジトリに載せてよいコミットの作者。GitHub の noreply アドレスを使い、個人のメールアドレスは載せない。
+# scripts/new が新しいプロジェクトに設定し、pre-commit がこれ以外の作者を止める。
+name=daisuke-okada
+email=65144660+daisuke-okada@users.noreply.github.com

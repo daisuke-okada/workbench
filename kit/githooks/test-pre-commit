@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# pre-commit のテスト: noreply 以外の作者のコミットを止め、noreply なら通す。
+set -uo pipefail
+hooks="$(cd "$(dirname "$0")" && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+cd "$work" || exit 1
+git init -q
+git config core.hooksPath "$hooks"
+echo a > a && git add a
+
+fail=0
+git config user.email someone@example.com
+if git commit -q -m t >/dev/null 2>&1; then echo "✘ 個人のアドレスのコミットが通った"; fail=1; else echo "✔ 個人のアドレスのコミットは止まる"; fi
+git config user.email 1+someone@users.noreply.github.com
+if git commit -q -m t >/dev/null 2>&1; then echo "✔ noreply のコミットは通る"; else echo "✘ noreply のコミットが止まった"; fail=1; fi
+exit "$fail"

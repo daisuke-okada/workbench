@@ -13,6 +13,7 @@ const RULES: readonly { pattern: RegExp; what: string }[] = [
   { pattern: /\b(npm|pnpm|yarn)\s+publish\b|\bcargo\s+publish\b/, what: "パッケージの公開" },
   { pattern: /\bcurl\b.*(\s-X\s*(POST|PUT|PATCH|DELETE)\b|\s(-d|--data\S*|-F|--form\S*|-T|--upload-file)\b)/, what: "外部への送信" },
   { pattern: /\bwb\s+(task\s+edit|status)\b/, what: "タスクの目的・完了条件・状態の変更" },
+  { pattern: /\bgit\s+config\b.*\buser\.(email|name)\b/, what: "コミットの作者の変更" },
   { pattern: /\bwget\b.*--post-(data|file)\b/, what: "外部への送信" },
 ];
 

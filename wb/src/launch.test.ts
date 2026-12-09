@@ -4,8 +4,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
-import { currentRun, listProjects, runLogPath, spawnRun, type ActiveRun } from "./launch.ts";
-import { renderTask } from "./render.ts";
+import { execFileSync } from "node:child_process";
+import { currentRun, groupOf, listProjects, listTemplates, runLogPath, spawnRun, type ActiveRun } from "./launch.ts";
+import { needsYou } from "./guard.ts";
+import { renderList, renderTask } from "./render.ts";
 import { startServer, type Launcher } from "./server.ts";
 import { createTask, loadTask } from "./task.ts";
 
@@ -136,4 +138,36 @@ test("切り離して起動した wb run の出力は、タスクごとのログ
     await new Promise((r) => setTimeout(r, 50));
   }
   assert.match(readFileSync(path, "utf8"), /wb: /);
+});
+
+test("雛形はアプリ(TypeScript)と学習(Lean)。作成先は apps/ と learn/", () => {
+  assert.ok(listTemplates().includes("app/ts"));
+  assert.ok(listTemplates().includes("learn/lean"));
+  assert.equal(groupOf("app/ts"), "apps");
+  assert.equal(groupOf("learn/lean"), "learn");
+  const page = renderList([], new Date(), { projects: ["."], templates: listTemplates(), running: null });
+  assert.ok(page.includes("新しいプロジェクト"));
+  assert.ok(page.includes("アプリ(TypeScript)"));
+});
+
+test("画面から雛形でプロジェクトを作ると、noreply の作者と ./verify が入る", async () => {
+  const res = await post("/projects", { kind: "learn/lean", name: "lean-basics" });
+  assert.equal(res.status, 200, res.body);
+  assert.match(res.body, /learn%2Flean-basics/);
+  const dir = join(home, "learn", "lean-basics");
+  assert.ok(existsSync(join(dir, "verify")));
+  const email = execFileSync("git", ["-C", dir, "config", "user.email"], { encoding: "utf8" }).trim();
+  assert.match(email, /@users\.noreply\.github\.com$/);
+  assert.ok(listProjects().includes("learn/lean-basics"));
+});
+
+test("不正な名前、知らない雛形、既にある名前では作らない", async () => {
+  assert.equal((await post("/projects", { kind: "learn/lean", name: "../evil" })).status, 400);
+  assert.equal((await post("/projects", { kind: "../../etc", name: "x" })).status, 400);
+  assert.equal((await post("/projects", { kind: "learn/lean", name: "lean" })).status, 400);
+});
+
+test("自走中にコミットの作者は変えさせない", () => {
+  assert.ok(needsYou("git config user.email me@gmail.com"));
+  assert.equal(needsYou("git config core.hooksPath .githooks"), null);
 });
