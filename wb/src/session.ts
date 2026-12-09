@@ -3,7 +3,17 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { sessionsDir } from "./paths.ts";
-import { WbError } from "./task.ts";
+import { WbError, type Status } from "./task.ts";
+
+/** interactive: 人が直接話すセッション。worker / supervisor: wb run が起動する実働と監視。 */
+export type SessionRole = "interactive" | "worker" | "supervisor";
+
+/** 実働エージェントが「あなたの番」を宣言した内容。wb run が次に動かす前に消す。 */
+export interface Handoff {
+  status: Extract<Status, "waiting" | "review" | "done">;
+  text: string;
+  at: string;
+}
 
 export interface SessionRecord {
   id: string;
@@ -19,6 +29,12 @@ export interface SessionRecord {
   progressFingerprint: string | null;
   /** Stop フックで続けて止めた回数 */
   stopBlocks: number;
+  role?: SessionRole;
+  handoff?: Handoff | null;
+}
+
+export function roleOf(record: SessionRecord): SessionRole {
+  return record.role ?? "interactive";
 }
 
 function sessionPath(id: string): string {

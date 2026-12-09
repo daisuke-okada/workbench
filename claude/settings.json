@@ -25,6 +25,11 @@
             "type": "command",
             "command": "$HOME/.claude/hooks/guard-github.py",
             "timeout": 15
+          },
+          {
+            "type": "command",
+            "command": "$HOME/dev/wb/bin/wb hook pre-bash",
+            "timeout": 15
           }
         ]
       }
@@ -45,5 +50,6 @@
         ]
       }
     ]
-  }
+  },
+  "theme": "auto"
 }

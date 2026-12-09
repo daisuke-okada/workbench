@@ -1,7 +1,8 @@
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
+import { blockMessage, needsYou } from "./guard.ts";
 import { insideWorkbench, wbHome } from "./paths.ts";
-import { fingerprint, gitRoot, loadSession, saveSession, type SessionRecord } from "./session.ts";
+import { fingerprint, gitRoot, loadSession, roleOf, saveSession, type SessionRecord } from "./session.ts";
 import { loadTask, STATUS_LABEL, type Task } from "./task.ts";
 import { nowIso } from "./time.ts";
 
@@ -10,6 +11,8 @@ export interface HookInput {
   cwd?: string;
   source?: string;
   stop_hook_active?: boolean;
+  tool_name?: string;
+  tool_input?: { command?: string };
 }
 
 export type HookResult =
@@ -51,6 +54,15 @@ function instructions(sessionId: string): string {
   ].join("\n");
 }
 
+const AUTONOMOUS = [
+  "あなたは wb run から自走で動いています。あなたが止まるのは「あなたの番」を宣言したときだけです:",
+  '- あなたにしか決められないことがあるとき: wb progress "<何を決めてほしいか、選択肢と私の案>" --status waiting',
+  '- 完了条件を満たしたとき: wb progress "<何をして、どう確かめたか>" --status review',
+  "- 自分で調べれば分かること、自分で決めてよいことは、聞かずに決めて進める。",
+  "- 宣言すると監視エージェントが審査し、認められなければ指示つきで差し戻されます。",
+  "- 依存パッケージの追加、リポジトリの作成や公開範囲の変更、ログイン、外部への送信は、自分でせず --status waiting で依頼する。",
+].join("\n");
+
 /** SessionStart: セッションを記録し、エージェントに渡す文脈を返す。 */
 export function sessionStart(input: HookInput, envFile?: string): HookResult {
   const id = input.session_id;
@@ -76,12 +88,14 @@ export function sessionStart(input: HookInput, envFile?: string): HookResult {
         stopBlocks: 0,
       };
   saveSession(record);
+  if (roleOf(record) === "supervisor") return { kind: "allow" };
 
   if (envFile) {
     appendFileSync(envFile, `export WB_SESSION_ID='${id}'\nexport PATH="${wbBin()}:$PATH"\n`);
   }
 
   const parts = [instructions(id)];
+  if (roleOf(record) === "worker") parts.push(AUTONOMOUS);
   if (record.task) {
     try {
       parts.unshift(describeTask(loadTask(record.task)));
@@ -114,22 +128,28 @@ export function stop(input: HookInput): HookResult {
     return { kind: "allow" };
   }
 
+  if (roleOf(record) === "supervisor") return { kind: "allow" };
+
   const allow = (note?: string): HookResult => {
     saveSession({ ...record, lastActiveAt: now, stopBlocks: 0 });
     return note ? { kind: "allow", note } : { kind: "allow" };
   };
 
-  if (current === null || current === record.startFingerprint) return allow();
-
+  const changed = current !== null && current !== record.startFingerprint;
   let reason: string | null = null;
-  if (!record.task) {
+  if (changed && !record.task) {
     reason =
       "ファイルを変更しましたが、このセッションはタスクに紐づいていません。\n" +
       `wb task new --title "..." --goal "..." --done "..." で登録するか、wb task link <ID> で既存のタスクに紐づけてください。`;
-  } else if (current !== record.progressFingerprint) {
+  } else if (changed && current !== record.progressFingerprint) {
     reason =
       `タスク ${record.task} の進捗が、最後の変更のあとに書かれていません。\n` +
       'wb progress "<何をして、どこまで進んだか>" で書いてください(判断待ちなら --status waiting、確認してほしいなら --status review)。';
+  }
+  if (!reason && roleOf(record) === "worker" && !record.handoff) {
+    reason =
+      "まだ「あなたの番」を宣言していません。自分で進められることは続けてください。\n" +
+      'あなたにしか決められないことがあるなら wb progress "..." --status waiting、完了したなら wb progress "..." --status review で宣言してから止まってください。';
   }
   if (!reason) return allow();
 
@@ -139,4 +159,15 @@ export function stop(input: HookInput): HookResult {
   }
   saveSession({ ...record, lastActiveAt: now, stopBlocks: blocks });
   return { kind: "block", reason: `workbench: ${reason}(${blocks}/${MAX_STOP_BLOCKS} 回目)` };
+}
+
+/** PreToolUse(Bash): 自走中の実働エージェントにだけ、あなたの確認が要る操作を止める。 */
+export function preBash(input: HookInput): HookResult {
+  const id = input.session_id;
+  const command = input.tool_input?.command;
+  if (!id || !command) return { kind: "allow" };
+  const record = loadSession(id);
+  if (!record || roleOf(record) !== "worker") return { kind: "allow" };
+  const what = needsYou(command);
+  return what ? { kind: "block", reason: blockMessage(what) } : { kind: "allow" };
 }

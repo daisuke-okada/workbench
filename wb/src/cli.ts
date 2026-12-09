@@ -1,12 +1,13 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { sessionStart, stop, type HookInput } from "./hooks.ts";
+import { preBash, sessionStart, stop, type HookInput } from "./hooks.ts";
+import { DEFAULT_MINUTES, MAX_SENDBACKS, run } from "./runner.ts";
 import { startServer } from "./server.ts";
 import { insideWorkbench } from "./paths.ts";
-import { fingerprint, gitRoot, loadSession, saveSession } from "./session.ts";
+import { fingerprint, gitRoot, loadSession, saveSession, type Handoff } from "./session.ts";
 import {
-  addProgress, createTask, linkSession, listTasks, loadTask, parseStatus, sortForList,
-  STATUS_LABEL, WbError, type Task,
+  addProgress, createTask, editTask, linkSession, listTasks, loadTask, parseStatus, sortForList,
+  STATUS_LABEL, WbError, type Status, type Task,
 } from "./task.ts";
 import { ago, nowIso } from "./time.ts";
 
@@ -16,10 +17,14 @@ const USAGE = `使い方:
   wb task new --title T --goal G --done D [--project P] [--status S]
                                         タスクを作り、このセッションに紐づける
   wb task link <ID>                     既存のタスクをこのセッションに紐づける
+  wb task edit <ID> [--title T] [--goal G] [--done D]
+                                        タスクの題・目的・完了条件を変える(人が使う)
   wb progress "<テキスト>" [--status S]  このセッションのタスクに進捗を書く
   wb status <ID> <状態>                 タスクの状態を変える(人が使う)
+  wb run <ID> [--message "..."] [--minutes N]
+                                        タスクを自走させる(実働と監視。あなたの番になるまで止まらない)
   wb serve [--port N]                   ブラウザの画面を開く(既定 http://127.0.0.1:4646)
-  wb hook session-start | stop          Claude Code のフックから呼ばれる
+  wb hook session-start | stop | pre-bash  Claude Code のフックから呼ばれる
 
 状態: todo / doing / waiting / review / done
 セッションは環境変数 WB_SESSION_ID か --session で指定します。`;
@@ -36,7 +41,7 @@ function attach(task: Task, session: string | null): Task {
   return linkSession(task, session);
 }
 
-function markProgress(session: string | null): void {
+function markProgress(session: string | null, handoff?: Handoff): void {
   if (!session) return;
   const record = loadSession(session);
   if (!record) return;
@@ -46,7 +51,13 @@ function markProgress(session: string | null): void {
     progressFingerprint: root ? fingerprint(root) : null,
     lastActiveAt: nowIso(),
     stopBlocks: 0,
+    ...(handoff ? { handoff } : {}),
   });
+}
+
+function handoffOf(status: Status | undefined, text: string): Handoff | undefined {
+  if (status === "waiting" || status === "review" || status === "done") return { status, text, at: nowIso() };
+  return undefined;
 }
 
 function currentProject(flag: string | undefined): string {
@@ -108,7 +119,15 @@ function runHook(name: string | undefined): number {
     if (result.note) process.stderr.write(`${result.note}\n`);
     return 0;
   }
-  throw new WbError(`知らないフックです: ${name ?? "(なし)"}(session-start か stop)`);
+  if (name === "pre-bash") {
+    const result = preBash(input);
+    if (result.kind === "block") {
+      process.stderr.write(`${result.reason}\n`);
+      return 2;
+    }
+    return 0;
+  }
+  throw new WbError(`知らないフックです: ${name ?? "(なし)"}(session-start、stop、pre-bash)`);
 }
 
 export function main(argv: string[]): number {
@@ -124,6 +143,8 @@ export function main(argv: string[]): number {
       status: { type: "string" },
       session: { type: "string" },
       port: { type: "string" },
+      message: { type: "string" },
+      minutes: { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -168,7 +189,18 @@ export function main(argv: string[]): number {
         console.log(`このセッションをタスク ${task.id}「${task.title}」に紐づけました。`);
         return 0;
       }
-      throw new WbError("wb task new か wb task link を使ってください。");
+      if (sub === "edit") {
+        const id = rest[0];
+        if (!id) throw new WbError("wb task edit <ID> --done \"...\" の形で指定してください。");
+        const task = editTask(loadTask(id), {
+          ...(values.title !== undefined ? { title: values.title } : {}),
+          ...(values.goal !== undefined ? { goal: values.goal } : {}),
+          ...(values.done !== undefined ? { done: values.done } : {}),
+        });
+        console.log(`タスク ${task.id} を変更しました。`);
+        return 0;
+      }
+      throw new WbError("wb task new、wb task link、wb task edit のどれかを使ってください。");
     }
     case "progress": {
       const text = [sub, ...rest].filter((s) => s !== undefined).join(" ");
@@ -178,7 +210,7 @@ export function main(argv: string[]): number {
         throw new WbError("このセッションはタスクに紐づいていません。先に wb task new か wb task link を実行してください。");
       }
       const task = addProgress(loadTask(record.task), { text, session, ...(status ? { status } : {}) });
-      markProgress(session);
+      markProgress(session, handoffOf(status, text));
       console.log(`進捗を記録しました: ${task.id}(${task.status})`);
       return 0;
     }
@@ -193,6 +225,14 @@ export function main(argv: string[]): number {
     }
     case "hook":
       return runHook(sub);
+    case "run": {
+      if (!sub) throw new WbError("wb run <ID> の形で指定してください。");
+      const minutes = Number(values.minutes ?? DEFAULT_MINUTES);
+      if (!Number.isInteger(minutes) || minutes <= 0) throw new WbError(`--minutes が不正です: ${values.minutes}`);
+      const outcome = run({ taskId: sub, minutes, maxSendbacks: MAX_SENDBACKS, ...(values.message ? { message: values.message } : {}) });
+      console.log(outcome === "user" ? "あなたの番です。wb show で確認してください。" : "上限に達したので止めました。wb show で確認してください。");
+      return 0;
+    }
     case "serve": {
       const port = Number(values.port ?? 4646);
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw new WbError(`ポート番号が不正です: ${values.port}`);
