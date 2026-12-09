@@ -19,6 +19,11 @@ export function sessionsDir(): string {
   return join(dataDir(), "sessions");
 }
 
+/** タスクのプロジェクト("apps/x" や ".")の作業フォルダ。 */
+export function projectDir(project: string): string {
+  return project === "." ? wbHome() : join(wbHome(), project);
+}
+
 /** シンボリックリンクを解決した実体のパス(存在しなければそのまま)。 */
 function real(path: string): string {
   const absolute = resolve(path);

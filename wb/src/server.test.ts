@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { request } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,9 +12,10 @@ import { createTask, loadTask } from "./task.ts";
 let home: string;
 let server: Server;
 let port: number;
+let mockupPort: number;
 
 before(async () => {
-  ({ server, port } = await startServer(0));
+  ({ server, port, mockupPort } = await startServer(0));
 });
 after(() => server.close());
 beforeEach(() => {
@@ -24,10 +25,11 @@ beforeEach(() => {
 });
 
 /** fetch は Host ヘッダを変えられないため、http.request で送る。 */
-function call(path: string, opts: { method?: string; headers?: Record<string, string>; body?: string } = {}) {
+function call(path: string, opts: { method?: string; headers?: Record<string, string>; body?: string; port?: number } = {}) {
+  const to = opts.port ?? port;
   return new Promise<{ status: number; body: string }>((resolve, reject) => {
     const req = request(
-      { host: "127.0.0.1", port, path, method: opts.method ?? "GET", headers: { Host: `127.0.0.1:${port}`, ...opts.headers } },
+      { host: "127.0.0.1", port: to, path, method: opts.method ?? "GET", headers: { Host: `127.0.0.1:${to}`, ...opts.headers } },
       (res) => {
         let body = "";
         res.setEncoding("utf8");
@@ -106,4 +108,37 @@ test("記録が変わると stamp が変わる", async () => {
 test("workbench 自体のタスク(project が .)は workbench と表示する", () => {
   assert.equal(projectLabel("."), "workbench");
   assert.equal(projectLabel("learn/demo"), "learn/demo");
+});
+
+test("プロジェクトの mockup/ をタスクページに埋め込み、別ポートから配信する", async () => {
+  const dir = join(home, "apps", "demo", "mockup");
+  mkdirSync(join(dir, "sub"), { recursive: true });
+  writeFileSync(join(dir, "index.html"), "<p>試作</p>");
+  writeFileSync(join(dir, "sub", "two.html"), "<p>2</p>");
+  writeFileSync(join(home, "apps", "demo", "secret.txt"), "秘密");
+  writeFileSync(join(dir, "notes.txt"), "テキスト");
+  symlinkSync(join(home, "apps", "demo", "secret.txt"), join(dir, "link.html"));
+  const task = createTask({ title: "試作", goal: "g", done: "d", project: "apps/demo", status: "todo" });
+
+  const base = `http://127.0.0.1:${mockupPort}/t/${task.id}/`;
+  const page = await call(`/t/${task.id}`);
+  assert.ok(page.body.includes(`<iframe class="mockup" name="mockup" src="${base}index.html"`));
+  assert.ok(page.body.includes(`href="${base}sub/two.html"`));
+
+  const mock = (path: string) => call(`/t/${task.id}/${path}`, { port: mockupPort });
+  const file = await mock("index.html");
+  assert.equal(file.status, 200);
+  assert.equal(file.body, "<p>試作</p>");
+  assert.equal((await mock("sub/two.html")).status, 200);
+  for (const bad of ["../secret.txt", "..%2Fsecret.txt", "notes.txt", "link.html", "missing.html", "%E0%A4%A"]) {
+    assert.equal((await mock(bad)).status, 404, bad);
+  }
+
+  assert.equal((await call("/api/tasks", { port: mockupPort, headers: { "X-WB": "1" } })).status, 404, "モックアップ側からは API に届かない");
+  assert.equal((await call(`/t/${task.id}/mockup/index.html`)).status, 404, "画面側のポートではモックアップを配信しない");
+});
+
+test("モックアップがなければ欄を出さない", async () => {
+  const task = createTask({ title: "試作なし", goal: "g", done: "d", project: "apps/none", status: "todo" });
+  assert.ok(!(await call(`/t/${task.id}`)).body.includes("<iframe"));
 });

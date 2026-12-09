@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { currentRun, lockPath } from "./launch.ts";
-import { dataDir, wbHome } from "./paths.ts";
+import { dataDir, projectDir } from "./paths.ts";
 import { fingerprint, gitRoot, loadSession, saveSession, type Handoff, type SessionRecord } from "./session.ts";
 import { addProgress, linkSession, loadTask, WbError, type Task } from "./task.ts";
 import { nowIso } from "./time.ts";
@@ -236,10 +236,6 @@ export interface RunOptions {
 
 export type RunOutcome = "user" | "limit";
 
-function projectDir(task: Task): string {
-  return task.project === "." ? wbHome() : join(wbHome(), task.project);
-}
-
 function newRecord(id: string, cwd: string, task: Task, role: "worker" | "supervisor"): SessionRecord {
   const now = nowIso();
   const root = gitRoot(cwd);
@@ -264,7 +260,7 @@ function runLocked(options: RunOptions, deps: RunDeps): RunOutcome {
   const deadline = deps.now() + (options.minutes ?? DEFAULT_MINUTES) * 60_000;
   let task = loadTask(options.taskId);
   if (task.status === "done") throw new WbError(`タスク ${task.id} は完了しています。続けるなら先に状態を変えてください。`);
-  const cwd = projectDir(task);
+  const cwd = projectDir(task.project);
   if (!existsSync(cwd)) throw new WbError(`プロジェクトのフォルダがありません: ${cwd}`);
 
   // claude のセッションは作業フォルダごとに保存されるので、プロジェクトを移したタスクは新しいセッションで始める

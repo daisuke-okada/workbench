@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
   createProject, currentRun, listProjects, listTemplates, readRunLog, runLogStamp, spawnRun, stopRun, type ActiveRun,
 } from "./launch.ts";
+import { listMockups, readMockupFile } from "./mockup.ts";
 import { tasksDir } from "./paths.ts";
 import { NEW_PROJECT, renderList, renderTask } from "./render.ts";
 import { addProgress, createTask, listTasks, loadTask, parseStatus, sortForList, WbError } from "./task.ts";
@@ -13,6 +14,8 @@ import { addProgress, createTask, listTasks, loadTask, parseStatus, sortForList,
  * - 127.0.0.1 にだけ bind する
  * - Host ヘッダが 127.0.0.1 / localhost 以外なら拒否(DNS リバインディング対策)
  * - 書き込み(POST)と API は X-WB ヘッダ必須。他のサイトからのフォーム送信や fetch では付けられない(CSRF 対策)
+ * - モックアップ(エージェントが書いた HTML)は別ポート = 別オリジンから配信する。
+ *   自分のオリジンで localStorage などは普通に動き、wb の API には X-WB ヘッダを付けられないので届かない。
  */
 export const HOST = "127.0.0.1";
 
@@ -39,14 +42,37 @@ export function stamp(launcher: Launcher = defaultLauncher): string {
   return `${files.length}:${latest}|${runPart}`;
 }
 
-function send(res: ServerResponse, status: number, body: string, type = "text/plain; charset=utf-8"): void {
+function send(res: ServerResponse, status: number, body: string, type = "text/plain; charset=utf-8", frameSrc = "'none'"): void {
   res.writeHead(status, {
     "Content-Type": type,
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+    "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-src ${frameSrc}`,
   });
   res.end(body);
+}
+
+/** モックアップ用のポートの処理。GET でモックアップのファイルを返すだけ。外への通信は CSP で止める。 */
+export function handleMockup(req: IncomingMessage, res: ServerResponse, port: number, mainPort: number): void {
+  if (!allowedHost(req.headers.host, port)) return send(res, 403, "このサーバーはローカルからのみ使えます。");
+  const path = new URL(req.url ?? "/", `http://${HOST}:${port}`).pathname;
+  const match = /^\/t\/([0-9]{8}-[0-9a-f]{4})\/(.+)$/.exec(path);
+  if (req.method !== "GET" || !match?.[1] || !match[2]) return send(res, 404, "見つかりません。");
+  let file: { body: Buffer; type: string } | null = null;
+  try {
+    file = readMockupFile(loadTask(match[1]).project, decodeURIComponent(match[2]));
+  } catch (error) {
+    if (!(error instanceof WbError || error instanceof URIError)) throw error;
+  }
+  if (!file) return send(res, 404, "見つかりません。");
+  res.writeHead(200, {
+    "Content-Type": file.type,
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy":
+      `default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self'; form-action 'none'; frame-ancestors http://${HOST}:${mainPort} http://localhost:${mainPort}`,
+  });
+  res.end(file.body);
 }
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -75,7 +101,9 @@ function startRun(launcher: Launcher, taskId: string, message: string): void {
   else launcher.start(taskId);
 }
 
-export async function handle(req: IncomingMessage, res: ServerResponse, port: number, launcher: Launcher = defaultLauncher): Promise<void> {
+export async function handle(
+  req: IncomingMessage, res: ServerResponse, port: number, launcher: Launcher = defaultLauncher, mockupPort: number | null = null,
+): Promise<void> {
   if (!allowedHost(req.headers.host, port)) return send(res, 403, "このサーバーはローカルからのみ使えます。");
   const url = new URL(req.url ?? "/", `http://${HOST}:${port}`);
   const path = url.pathname;
@@ -118,8 +146,11 @@ export async function handle(req: IncomingMessage, res: ServerResponse, port: nu
       const action = detail[2];
       if (req.method === "GET" && !action) {
         const running = launcher.current();
-        const view = { running: running?.task === id, busy: running !== null, log: readRunLog(id) };
-        return send(res, 200, renderTask(loadTask(id), new Date(), view), htmlType);
+        const task = loadTask(id);
+        const mockupBase = mockupPort === null ? null : `http://${HOST}:${mockupPort}/t/${id}/`;
+        const mockups = mockupBase ? { base: mockupBase, files: listMockups(task.project) } : null;
+        const view = { running: running?.task === id, busy: running !== null, log: readRunLog(id), mockups };
+        return send(res, 200, renderTask(task, new Date(), view), htmlType, mockupPort === null ? "'none'" : `http://${HOST}:${mockupPort}`);
       }
       if (req.method === "POST" && action === "status") {
         const status = parseStatus(field(await readJson(req), "status"));
@@ -149,18 +180,41 @@ export async function handle(req: IncomingMessage, res: ServerResponse, port: nu
   }
 }
 
-export function startServer(port: number, launcher: Launcher = defaultLauncher): Promise<{ server: Server; port: number }> {
+function listen(server: Server, port: number): Promise<number> {
   return new Promise((resolve, reject) => {
-    const server = createServer((req, res) => {
-      const actual = (server.address() as { port: number }).port;
-      handle(req, res, actual, launcher).catch((error: unknown) => {
-        console.error(error);
-        if (!res.headersSent) send(res, 500, "サーバーでエラーが起きました。");
-      });
-    });
     server.once("error", reject);
-    server.listen(port, HOST, () => {
-      resolve({ server, port: (server.address() as { port: number }).port });
-    });
+    server.listen(port, HOST, () => resolve((server.address() as { port: number }).port));
   });
+}
+
+function onError(res: ServerResponse) {
+  return (error: unknown) => {
+    console.error(error);
+    if (!res.headersSent) send(res, 500, "サーバーでエラーが起きました。");
+  };
+}
+
+/** 画面のサーバーと、モックアップ用のサーバー(空いているポート)を立てる。画面を閉じると両方閉じる。 */
+export async function startServer(port: number, launcher: Launcher = defaultLauncher): Promise<{ server: Server; port: number; mockupPort: number }> {
+  let mainPort = 0;
+  let mockupPort = 0;
+  const mockupServer = createServer((req, res) => {
+    try {
+      handleMockup(req, res, mockupPort, mainPort);
+    } catch (error) {
+      onError(res)(error);
+    }
+  });
+  const server = createServer((req, res) => {
+    handle(req, res, mainPort, launcher, mockupPort).catch(onError(res));
+  });
+  mockupPort = await listen(mockupServer, 0);
+  try {
+    mainPort = await listen(server, port);
+  } catch (error) {
+    mockupServer.close();
+    throw error;
+  }
+  server.on("close", () => mockupServer.close());
+  return { server, port: mainPort, mockupPort };
 }
