@@ -6,6 +6,17 @@
     ]
   },
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/dev/wb/bin/wb hook session-start",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "Bash",
@@ -21,6 +32,11 @@
     "Stop": [
       {
         "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/dev/wb/bin/wb hook stop",
+            "timeout": 30
+          },
           {
             "type": "command",
             "command": "$HOME/.claude/hooks/stop-verify.sh",

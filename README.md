@@ -11,11 +11,15 @@
 ```
 ~/dev/
 ├── CLAUDE.md          指摘をガードレールに変える手順(これだけ)
+├── verify             workbench 自体の verify(wb、GitHub ガード、shellcheck)
+├── wb/                タスクとセッションの目的・進捗を記録する wb コマンド(TypeScript)
+├── .workbench/        stop-hook(追跡)、tasks/ と sessions/(記録。git 管理外)
 ├── kit/               全プロジェクト共有の決定的ツール
 │   ├── verify/        ./verify の共通部品
+│   ├── tsconfig/      TypeScript の共通設定(strict、erasableSyntaxOnly)
 │   └── githooks/      pre-commit(gitleaks によるシークレット検知)
 ├── claude/            ~/.claude にリンクする Claude Code の個人設定
-│   ├── settings.json  Stop フック、権限
+│   ├── settings.json  SessionStart / Stop フック、GitHub ガード、権限
 │   ├── hooks/         Stop フック、GitHub ガード
 │   └── skills/        guardrail skill
 ├── templates/         プロジェクトの雛形
@@ -32,6 +36,24 @@
 1. **`./verify` 契約**: どのプロジェクトも、ルートに実行可能な `./verify` を持ちます。エージェントも人も CI も、これが通るかで「完成したか」を判定します。
 2. **Stop フック**: `.workbench/stop-hook` を持つプロジェクトでは、エージェントが作業を終える前に `./verify` が自動で走ります。失敗すると終われません(同じセッションで3回続けて失敗したら止めるのをやめ、報告させます)。
 3. **guardrail 手順**: 指摘した間違いは、設計 → lint → テスト → 文章の順で、仕組みに変えます。`/guardrail` skill でも呼び出せます。
+
+## タスクとセッションの記録(wb)
+
+子セッションごとの「目的」と「進捗」を、フックで漏れなく記録します。単位はセッションではなくタスクです(1つのタスクが複数のセッションにまたがるため)。
+
+```bash
+wb ls                     # 返事待ち → 確認待ち → 進行中 → 未着手 の順に一覧
+wb show <ID>              # 目的、完了条件、進捗ログ
+wb task new --title "..." --goal "..." --done "..."   # エージェントが登録
+wb progress "..." [--status waiting|review|done]      # エージェントが進捗を書く
+```
+
+- **SessionStart フック**: `~/dev` の中のセッションを記録し、`wb` の使い方と、紐づくタスクの目的・最近の進捗をエージェントに渡します。
+- **Stop フック**: ファイルを変更したのにタスクに紐づいていない、または変更のあとに進捗を書いていないときは、作業を終えさせません(3回続けたら止めるのをやめて知らせます)。ファイルを変えていない質問だけのセッションは止めません。
+- 記録は `~/dev/.workbench/tasks/<ID>.md`(人が読める Markdown)と `sessions/<ID>.json` です。個人的な内容なので git の管理外です。
+- 実行は Node 22.18 以上の型除去で、ビルドは不要です。
+
+今後、ブラウザの画面(`wb serve`)と、画面の入力欄からヘッドレスの `claude -p` でセッションを動かす機能を足します。API の従量課金にならないよう、起動時は必ず `ANTHROPIC_API_KEY` を外します。
 
 ## GitHub ガード
 

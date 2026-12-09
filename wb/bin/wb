@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# wb コマンドの入口。TypeScript を Node の型除去でそのまま実行する。
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+exec node --no-warnings=ExperimentalWarning "$here/../src/cli.ts" "$@"

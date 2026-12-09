@@ -24,6 +24,7 @@ fingerprint="$(
     git -C "$root" rev-parse HEAD 2>/dev/null
     git -C "$root" status --porcelain
     git -C "$root" diff HEAD 2>/dev/null
+    git -C "$root" ls-files --others --exclude-standard | git -C "$root" hash-object --stdin-paths
   } | shasum | cut -d' ' -f1
 )"
 pass_file="$gitdir/workbench-verify-pass"

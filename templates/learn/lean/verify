@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 課題が解けているかを判定する。ビルドが通り、sorry が残っていなければ合格。
 set -uo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 . .workbench/verify-lib.sh
 
 no_sorry() {

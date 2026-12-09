@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# workbench 自体の verify。Stop フックから作業の終わりごとに呼ばれるので、速く終わるものだけを入れる。
+# 雛形の selftest(Lean のビルド)は時間がかかるため CI だけで実行する。
+set -uo pipefail
+cd "$(dirname "$0")" || exit 1
+. kit/verify/lib.sh
+
+if need node "volta install node@22 など、Node 22.18 以上を入れてください"; then
+  if [ ! -d wb/node_modules ]; then
+    step "wb の依存を入れる" npm --prefix wb ci --silent
+  fi
+  step "wb: 型チェック" npm --prefix wb run --silent typecheck
+  step "wb: テスト" npm --prefix wb test --silent
+fi
+step "GitHub ガードのテスト" claude/hooks/test-guard-github
+if need shellcheck "brew install shellcheck"; then
+  step "シェルスクリプトの検査" shellcheck -S warning verify scripts/new scripts/selftest claude/install.sh \
+    claude/hooks/stop-verify.sh claude/hooks/refresh-github-orgs claude/hooks/test-guard-github \
+    kit/githooks/pre-commit wb/bin/wb templates/learn/lean/verify
+fi
+finish

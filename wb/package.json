@@ -1,0 +1,17 @@
+{
+  "name": "wb",
+  "private": true,
+  "type": "module",
+  "description": "workbench: タスクとセッションの目的・進捗を記録し、一覧する",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --no-warnings --test \"src/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}
