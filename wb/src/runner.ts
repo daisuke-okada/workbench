@@ -36,7 +36,16 @@ function checked(args: string[]): string[] {
   return args;
 }
 
-const WORKER_TOOLS = ["Bash", "Edit", "Write", "Read", "Glob", "Grep", "WebSearch", "WebFetch"];
+/**
+ * claude.ai のコネクタのうち、自走でも使ってよい読み取り専用のもの。
+ * 自走は確認ダイアログを出せず、ここに無いツールは拒否される。書き込み系(更新・共有・送信)は入れない。
+ */
+export const READ_ONLY_CONNECTOR_TOOLS = [
+  "mcp__claude_ai_Google_Sheets__get_spreadsheet",
+  "mcp__claude_ai_Google_Sheets__get_values",
+];
+
+const WORKER_TOOLS = ["Bash", "Edit", "Write", "Read", "Glob", "Grep", "WebSearch", "WebFetch", ...READ_ONLY_CONNECTOR_TOOLS];
 const SUPERVISOR_TOOLS = ["Read", "Glob", "Grep", "Bash(git diff:*)", "Bash(git status:*)", "Bash(git log:*)"];
 
 export function workerArgs(message: string, session: string, resume: boolean): string[] {

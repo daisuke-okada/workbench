@@ -10,7 +10,7 @@ import { main } from "./cli.ts";
 import { blockMessage, needsYou } from "./guard.ts";
 import { preBash, sessionStart, stop } from "./hooks.ts";
 import {
-  BILLING_ENV, claudeBin, claudeEnv, defaultDeps, parseVerdict, run, supervisorArgs, workerArgs, type RunDeps, type Verdict,
+  BILLING_ENV, claudeBin, claudeEnv, defaultDeps, parseVerdict, READ_ONLY_CONNECTOR_TOOLS, run, supervisorArgs, workerArgs, type RunDeps, type Verdict,
 } from "./runner.ts";
 import { loadSession, saveSession } from "./session.ts";
 import { createTask, loadTask, WbError } from "./task.ts";
@@ -206,6 +206,15 @@ test("画面で付いたコメントは、次の再開で一度だけ渡す", ()
 
   run({ taskId: task.id }, deps);
   assert.doesNotMatch(calls[4]?.args[1] ?? "", /画面でもらったコメント/, "渡したコメントは繰り返さない");
+});
+
+test("実働に渡すコネクタは読み取り専用のものだけ", () => {
+  const args = workerArgs("m", "00000000-0000-4000-8000-000000000001", false);
+  for (const tool of READ_ONLY_CONNECTOR_TOOLS) assert.ok(args.includes(tool), tool);
+  const connectors = args.filter((a) => a.startsWith("mcp__"));
+  for (const tool of connectors) {
+    assert.match(tool, /__(get|read|list|search)_[a-z_]+$/, `${tool} は読み取り専用に見えない`);
+  }
 });
 
 test("自走は同時に1つだけ", () => {
