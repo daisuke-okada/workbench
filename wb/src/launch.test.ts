@@ -9,7 +9,18 @@ import { currentRun, groupOf, listProjects, listTemplates, runLogPath, spawnRun,
 import { needsYou } from "./guard.ts";
 import { renderList, renderTask } from "./render.ts";
 import { startServer, type Launcher } from "./server.ts";
-import { createTask, loadTask } from "./task.ts";
+import { main } from "./cli.ts";
+import { createTask, loadTask, WbError } from "./task.ts";
+
+const quiet = <T>(fn: () => T): T => {
+  const log = console.log;
+  console.log = () => {};
+  try {
+    return fn();
+  } finally {
+    console.log = log;
+  }
+};
 
 let home: string;
 let server: Server;
@@ -61,8 +72,9 @@ function post(path: string, body: unknown, headers: Record<string, string> = { "
 const make = (status: "todo" | "waiting" | "done" = "todo") =>
   createTask({ title: "入力画面", goal: "家計簿を付けやすくする", done: "入力できる", project: "apps/kakeibo", status });
 
-test("プロジェクトは workbench 自体と apps/ learn/ の下のフォルダ", () => {
-  assert.deepEqual(listProjects(), [".", "apps/kakeibo", "learn/lean"]);
+test("プロジェクトは apps/ learn/ の下のフォルダ(_ で始まるものを除く)と、最後に workbench 自体", () => {
+  mkdirSync(join(home, "apps", "_mockups"), { recursive: true });
+  assert.deepEqual(listProjects(), ["apps/kakeibo", "learn/lean", "."]);
 });
 
 test("画面から新しいタスクを作り、すぐ自走させられる", async () => {
@@ -170,4 +182,31 @@ test("不正な名前、知らない雛形、既にある名前では作らな�
 test("自走中にコミットの作者は変えさせない", () => {
   assert.ok(needsYou("git config user.email me@gmail.com"));
   assert.equal(needsYou("git config core.hooksPath .githooks"), null);
+});
+
+test("タスクの欄は、プロジェクトを選ばないと作れない。既定で workbench を選ばない", async () => {
+  const page = renderList([], new Date(), { projects: listProjects(), templates: listTemplates(), running: null });
+  assert.match(page, /<option value="" selected disabled>選んでください<\/option>/);
+  assert.ok(page.includes("workbench 自体(この仕組みの改修)"));
+  assert.ok(page.includes("＋ 新しいプロジェクトを作る"));
+  assert.equal((await post("/tasks", { title: "t", goal: "g", done: "d", project: "" })).status, 400);
+});
+
+test("タスクと一緒に新しいプロジェクトを作れる。題が空ならプロジェクトも作らない", async () => {
+  const bad = await post("/tasks", { title: "", goal: "g", done: "d", project: "__new__", newKind: "learn/lean", newName: "orphan" });
+  assert.equal(bad.status, 400);
+  assert.ok(!existsSync(join(home, "learn", "orphan")));
+
+  const res = await post("/tasks", { title: "t", goal: "g", done: "d", project: "__new__", newKind: "learn/lean", newName: "logic" });
+  assert.equal(res.status, 200, res.body);
+  const id = (JSON.parse(res.body) as { redirect: string }).redirect.replace("/t/", "");
+  assert.equal(loadTask(id).project, "learn/logic");
+  assert.ok(existsSync(join(home, "learn", "logic", "verify")));
+});
+
+test("タスクのプロジェクトは後から変えられる。知らないプロジェクトには変えない", () => {
+  const task = make();
+  quiet(() => main(["task", "edit", task.id, "--project", "learn/lean"]));
+  assert.equal(loadTask(task.id).project, "learn/lean");
+  assert.throws(() => quiet(() => main(["task", "edit", task.id, "--project", "apps/nothing"])), WbError);
 });

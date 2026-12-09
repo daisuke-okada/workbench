@@ -5,7 +5,7 @@ import {
   createProject, currentRun, listProjects, listTemplates, readRunLog, runLogStamp, spawnRun, stopRun, type ActiveRun,
 } from "./launch.ts";
 import { tasksDir } from "./paths.ts";
-import { renderList, renderTask } from "./render.ts";
+import { NEW_PROJECT, renderList, renderTask } from "./render.ts";
 import { addProgress, createTask, listTasks, loadTask, parseStatus, sortForList, WbError } from "./task.ts";
 
 /**
@@ -99,11 +99,15 @@ export async function handle(req: IncomingMessage, res: ServerResponse, port: nu
     }
     if (req.method === "POST" && path === "/tasks") {
       const body = await readJson(req);
-      const project = field(body, "project");
-      if (!listProjects().includes(project)) throw new WbError(`知らないプロジェクトです: ${project}`);
-      const task = createTask({
-        title: field(body, "title"), goal: field(body, "goal"), done: field(body, "done"), project, status: "todo",
-      });
+      const fields = { title: field(body, "title"), goal: field(body, "goal"), done: field(body, "done") };
+      for (const [label, value] of [["題", fields.title], ["目的", fields.goal], ["完了条件", fields.done]] as const) {
+        if (!value.trim()) throw new WbError(`${label}を書いてください。`);
+      }
+      let project = field(body, "project");
+      if (project === "") throw new WbError("プロジェクトを選んでください。");
+      if (project === NEW_PROJECT) project = createProject(field(body, "newKind"), field(body, "newName"));
+      else if (!listProjects().includes(project)) throw new WbError(`知らないプロジェクトです: ${project}`);
+      const task = createTask({ ...fields, project, status: "todo" });
       if (body.run === true) startRun(launcher, task.id, "");
       return send(res, 200, JSON.stringify({ redirect: `/t/${task.id}` }), json);
     }

@@ -100,17 +100,17 @@ export function addProgress(task: Task, entry: { text: string; session: string |
 }
 
 /** 人がタイトル・目的・完了条件を変える。変えた内容は進捗ログにも残す。 */
-export function editTask(task: Task, changes: { title?: string; goal?: string; done?: string }): Task {
-  const labels = { title: "タイトル", goal: "目的", done: "完了条件" } as const;
+export function editTask(task: Task, changes: { title?: string; goal?: string; done?: string; project?: string }): Task {
+  const labels = { title: "タイトル", goal: "目的", done: "完了条件", project: "プロジェクト" } as const;
   let next: Task = { ...task };
   const notes: string[] = [];
-  for (const key of ["title", "goal", "done"] as const) {
+  for (const key of ["title", "goal", "done", "project"] as const) {
     const value = changes[key];
     if (value === undefined) continue;
     next = { ...next, [key]: singleLine(labels[key], value) };
     notes.push(`${labels[key]}を「${next[key]}」に変更`);
   }
-  if (notes.length === 0) throw new WbError("--title、--goal、--done のどれかを指定してください。");
+  if (notes.length === 0) throw new WbError("--title、--goal、--done、--project のどれかを指定してください。");
   saveTask(next);
   return addProgress(next, { text: `あなた: ${notes.join("、")}`, session: null });
 }

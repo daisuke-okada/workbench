@@ -65,17 +65,17 @@ export function stopRun(run: ActiveRun): void {
   }
 }
 
-/** タスクを作れるプロジェクト: workbench 自体と、apps/ と learn/ の下のフォルダ。 */
+/** タスクを作れるプロジェクト: apps/ と learn/ の下のフォルダ(. や _ で始まるものを除く)と、最後に workbench 自体。 */
 export function listProjects(): string[] {
-  const projects = ["."];
+  const projects: string[] = [];
   for (const group of ["apps", "learn"]) {
     const dir = join(wbHome(), group);
     if (!existsSync(dir)) continue;
     for (const name of readdirSync(dir).sort()) {
-      if (!name.startsWith(".") && statSync(join(dir, name)).isDirectory()) projects.push(`${group}/${name}`);
+      if (!/^[._]/.test(name) && statSync(join(dir, name)).isDirectory()) projects.push(`${group}/${name}`);
     }
   }
-  return projects;
+  return [...projects, "."];
 }
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..", "..");

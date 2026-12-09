@@ -88,6 +88,16 @@ async function poll() {
   setTimeout(poll, 3000);
 }
 poll();
+for (const sel of document.querySelectorAll('[data-new-project]')) {
+  const fields = sel.form.querySelector('[data-new-fields]');
+  const sync = () => {
+    const on = sel.value === '__new__';
+    fields.hidden = !on;
+    fields.querySelector('input[name=newName]').required = on;
+  };
+  sel.addEventListener('change', sync);
+  sync();
+}
 for (const f of document.querySelectorAll('form[data-post]')) {
   f.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -169,30 +179,35 @@ const GROUPS: readonly { title: string; statuses: readonly Status[] }[] = [
   { title: "完了", statuses: ["done"] },
 ];
 
-function newTaskForm(view: ListView): Raw {
-  const options = view.projects.map(
-    (p) => html`<option value="${p}"${p === view.selected ? raw(" selected") : null}>${projectLabel(p)}</option>`,
-  );
-  return html`<details class="new"${view.selected ? raw(" open") : null}><summary>新しいタスク</summary>
-<section class="block"><form class="stack" data-post="/tasks">
-  <label>題<input type="text" name="title" required placeholder="例: 家計簿アプリの入力画面を作る"></label>
-  <label>目的<input type="text" name="goal" required placeholder="何のためにやるか"></label>
-  <label>完了条件<input type="text" name="done" required placeholder="どうなったら完了か(確かめられる形で)"></label>
-  <label>プロジェクト<select name="project">${options}</select></label>
-  <div class="actions"><label class="check"><input type="checkbox" name="run"${view.running ? raw(" disabled") : null}> 作ったらすぐ自走させる</label>
-  <button class="primary" type="submit">作る</button></div>
-</form></section></details>`;
+/** プロジェクト欄で「新しく作る」を表す値。実在のプロジェクト名とは重ならない(名前は英小文字で始まる)。 */
+export const NEW_PROJECT = "__new__";
+
+export function projectOptionLabel(project: string): string {
+  return project === "." ? "workbench 自体(この仕組みの改修)" : project;
 }
 
-function newProjectForm(view: ListView): Raw {
-  const options = view.templates.map((t) => html`<option value="${t}">${TEMPLATE_LABEL[t] ?? t}</option>`);
-  return html`<details class="new"><summary>新しいプロジェクト</summary>
-<section class="block"><form class="stack" data-post="/projects">
-  <label>雛形<select name="kind">${options}</select></label>
-  <label>名前(英小文字・数字・ハイフン)<input type="text" name="name" required pattern="[a-z][a-z0-9-]*" placeholder="例: kakeibo"></label>
-  <div class="actions"><button class="primary" type="submit">作る</button>
-  <span class="quiet">apps/ か learn/ の下に、./verify 付きで作ります。依存のインストールに少しかかります。</span></div>
-</form></section></details>`;
+function newTaskForm(view: ListView): Raw {
+  const preselected = view.selected && view.projects.includes(view.selected) ? view.selected : null;
+  const options = view.projects.map(
+    (p) => html`<option value="${p}"${p === preselected ? raw(" selected") : null}>${projectOptionLabel(p)}</option>`,
+  );
+  const kinds = view.templates.map((t) => html`<option value="${t}">${TEMPLATE_LABEL[t] ?? t}</option>`);
+  return html`<section class="block"><h3>新しいタスク</h3><form class="stack" data-post="/tasks">
+  <label>プロジェクト(どこで作業するか)<select name="project" required data-new-project>
+    <option value=""${preselected ? null : raw(" selected")} disabled>選んでください</option>
+    <option value="${NEW_PROJECT}">＋ 新しいプロジェクトを作る</option>
+    ${options}
+  </select></label>
+  <div class="stack" data-new-fields hidden>
+    <label>新しいプロジェクトの名前(英小文字・数字・ハイフン)<input type="text" name="newName" pattern="[a-z][a-z0-9-]*" placeholder="例: kazoku-todo"></label>
+    <label>雛形<select name="newKind">${kinds}</select></label>
+  </div>
+  <label>題<input type="text" name="title" required placeholder="例: 家族で共有する todo アプリ"></label>
+  <label>目的<input type="text" name="goal" required placeholder="何のためにやるか"></label>
+  <label>完了条件<input type="text" name="done" required placeholder="どうなったら完了か(確かめられる形で)"></label>
+  <div class="actions"><label class="check"><input type="checkbox" name="run"${view.running ? raw(" disabled") : null}> 作ったらすぐ自走させる</label>
+  <button class="primary" type="submit">作る</button></div>
+</form></section>`;
 }
 
 export function renderList(tasks: Task[], now: Date = new Date(), view: ListView = { projects: [], templates: [], running: null }): string {
@@ -205,7 +220,6 @@ export function renderList(tasks: Task[], now: Date = new Date(), view: ListView
     "workbench",
     html`<header><h1>workbench</h1><span class="quiet">${tasks.length} 件のタスク</span></header>
 ${newTaskForm(view)}
-${newProjectForm(view)}
 ${groups.length ? groups : html`<p class="empty">タスクはまだありません。セッションでファイルを変更すると、エージェントが登録します。</p>`}`,
   );
 }

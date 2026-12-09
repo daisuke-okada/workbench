@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { preBash, sessionStart, stop, type HookInput } from "./hooks.ts";
+import { listProjects } from "./launch.ts";
 import { DEFAULT_MINUTES, MAX_SENDBACKS, run } from "./runner.ts";
 import { startServer } from "./server.ts";
 import { insideWorkbench } from "./paths.ts";
@@ -17,8 +18,8 @@ const USAGE = `使い方:
   wb task new --title T --goal G --done D [--project P] [--status S]
                                         タスクを作り、このセッションに紐づける
   wb task link <ID>                     既存のタスクをこのセッションに紐づける
-  wb task edit <ID> [--title T] [--goal G] [--done D]
-                                        タスクの題・目的・完了条件を変える(人が使う)
+  wb task edit <ID> [--title T] [--goal G] [--done D] [--project P]
+                                        タスクの題・目的・完了条件・プロジェクトを変える(人が使う)
   wb progress "<テキスト>" [--status S]  このセッションのタスクに進捗を書く
   wb status <ID> <状態>                 タスクの状態を変える(人が使う)
   wb run <ID> [--message "..."] [--minutes N]
@@ -58,6 +59,13 @@ function markProgress(session: string | null, handoff?: Handoff): void {
 function handoffOf(status: Status | undefined, text: string): Handoff | undefined {
   if (status === "waiting" || status === "review" || status === "done") return { status, text, at: nowIso() };
   return undefined;
+}
+
+function knownProject(project: string): string {
+  if (!listProjects().includes(project)) {
+    throw new WbError(`知らないプロジェクトです: ${project}(使えるもの: ${listProjects().join(", ")})`);
+  }
+  return project;
 }
 
 function currentProject(flag: string | undefined): string {
@@ -196,6 +204,7 @@ export function main(argv: string[]): number {
           ...(values.title !== undefined ? { title: values.title } : {}),
           ...(values.goal !== undefined ? { goal: values.goal } : {}),
           ...(values.done !== undefined ? { done: values.done } : {}),
+          ...(values.project !== undefined ? { project: knownProject(values.project) } : {}),
         });
         console.log(`タスク ${task.id} を変更しました。`);
         return 0;

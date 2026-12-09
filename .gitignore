@@ -15,3 +15,5 @@ node_modules/
 # workbench のタスクとセッションの記録(個人的な内容のため公開しない)
 /.workbench/tasks/
 /.workbench/sessions/
+/.workbench/runs/
+/.workbench/run.lock
