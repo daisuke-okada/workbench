@@ -4,7 +4,13 @@ set -uo pipefail
 hooks="$(cd "$(dirname "$0")" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-cd "$work" || exit 1
+# 作者の検査だけを確かめるため、gitleaks は常に通る代役に差し替える(gitleaks の無い環境でも動くように)
+mkdir -p "$work/bin"
+printf '#!/bin/sh\nexit 0\n' > "$work/bin/gitleaks"
+chmod +x "$work/bin/gitleaks"
+export PATH="$work/bin:$PATH"
+mkdir -p "$work/repo"
+cd "$work/repo" || exit 1
 git init -q
 git config core.hooksPath "$hooks"
 echo a > a && git add a
