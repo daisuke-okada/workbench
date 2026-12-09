@@ -1,0 +1,153 @@
+import { STATUS_LABEL, STATUSES, type Status, type Task } from "./task.ts";
+import { ago } from "./time.ts";
+
+/** HTML に埋め込む文字列は、必ずここを通す。 */
+export function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+/** テンプレートの埋め込み値を自動でエスケープする。生の HTML は raw() で包んだものだけ。 */
+class Raw {
+  readonly html: string;
+  constructor(html: string) {
+    this.html = html;
+  }
+}
+export const raw = (html: string): Raw => new Raw(html);
+type Value = string | number | Raw | readonly Raw[] | null | undefined;
+
+export function html(strings: TemplateStringsArray, ...values: Value[]): Raw {
+  let out = strings[0] ?? "";
+  values.forEach((value, i) => {
+    if (value instanceof Raw) out += value.html;
+    else if (Array.isArray(value)) out += value.map((v: Raw) => v.html).join("");
+    else if (value !== null && value !== undefined) out += escapeHtml(String(value));
+    out += strings[i + 1] ?? "";
+  });
+  return new Raw(out);
+}
+
+const STYLE = `
+:root { color-scheme: light dark; --bg:#f7f7f5; --card:#fff; --ink:#1d1d1b; --quiet:#6b6b66; --line:#e4e3de;
+  --waiting:#c2410c; --review:#1d4ed8; --doing:#15803d; --todo:#6b6b66; --done:#9a9a94; }
+@media (prefers-color-scheme: dark) { :root { --bg:#161615; --card:#1f1f1d; --ink:#ececea; --quiet:#a3a39d; --line:#333330;
+  --waiting:#fb923c; --review:#60a5fa; --doing:#4ade80; --todo:#a3a39d; --done:#6b6b66; } }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.6 -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width: 920px; margin: 0 auto; padding: 32px 20px 64px; }
+header { display:flex; align-items:baseline; justify-content:space-between; gap:16px; margin-bottom:24px; }
+h1 { font-size:20px; margin:0; } h2 { font-size:14px; color:var(--quiet); margin:28px 0 8px; font-weight:600; }
+a { color:inherit; } .quiet { color:var(--quiet); font-size:13px; }
+.card { display:block; background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin:8px 0; text-decoration:none; }
+.card:hover { border-color:var(--quiet); }
+.row { display:flex; gap:10px; align-items:baseline; flex-wrap:wrap; }
+.title { font-weight:600; } .last { margin-top:4px; }
+.badge { font-size:12px; font-weight:600; padding:1px 8px; border-radius:999px; border:1px solid currentColor; white-space:nowrap; }
+.s-waiting { color:var(--waiting); } .s-review { color:var(--review); } .s-doing { color:var(--doing); }
+.s-todo { color:var(--todo); } .s-done { color:var(--done); }
+.attention { border-left:4px solid var(--waiting); } .attention.review { border-left-color:var(--review); }
+section.block { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin:12px 0; }
+section.block h3 { margin:0 0 6px; font-size:13px; color:var(--quiet); }
+.pre { white-space:pre-wrap; margin:0; }
+ol.log { list-style:none; padding:0; margin:0; } ol.log li { padding:8px 0; border-top:1px solid var(--line); }
+ol.log li:first-child { border-top:0; }
+form.status { display:flex; gap:6px; flex-wrap:wrap; }
+form.status button { font:inherit; font-size:13px; padding:4px 10px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--ink); cursor:pointer; }
+form.status button[aria-pressed="true"] { border-color:currentColor; font-weight:600; }
+.empty { color:var(--quiet); padding:24px 0; }
+`;
+
+/** 記録が変わったら自動で再読み込みする(3秒ごとに /api/stamp を確認)。 */
+const LIVE = `
+let stamp = null;
+async function poll() {
+  try {
+    const r = await fetch('/api/stamp', { headers: { 'X-WB': '1' } });
+    const s = await r.text();
+    if (stamp !== null && s !== stamp) location.reload();
+    stamp = s;
+  } catch {}
+  setTimeout(poll, 3000);
+}
+poll();
+for (const b of document.querySelectorAll('[data-status]')) {
+  b.addEventListener('click', async () => {
+    const r = await fetch(location.pathname + '/status', {
+      method: 'POST', headers: { 'X-WB': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: b.dataset.status }),
+    });
+    if (r.ok) location.reload(); else alert(await r.text());
+  });
+}
+`;
+
+function page(title: string, body: Raw): string {
+  return html`<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${title}</title><style>${raw(STYLE)}</style></head>
+<body><main>${body}</main><script>${raw(LIVE)}</script></body></html>`.html;
+}
+
+export function projectLabel(project: string): string {
+  return project === "." ? "workbench" : project;
+}
+
+function badge(status: Status): Raw {
+  return html`<span class="badge s-${status}">${STATUS_LABEL[status]}</span>`;
+}
+
+function card(task: Task, now: Date): Raw {
+  const last = task.log.at(-1);
+  const attention = task.status === "waiting" || task.status === "review";
+  return html`<a class="card${attention ? raw(` attention ${task.status}`) : ""}" href="/t/${task.id}">
+  <div class="row">${badge(task.status)}<span class="title">${task.title}</span>
+    <span class="quiet">${projectLabel(task.project)} · ${ago(task.updated, now)}</span></div>
+  ${last ? html`<div class="last quiet">${last.text}</div>` : null}
+</a>`;
+}
+
+const GROUPS: readonly { title: string; statuses: readonly Status[] }[] = [
+  { title: "あなたの番(返事待ち・確認待ち)", statuses: ["waiting", "review"] },
+  { title: "進行中", statuses: ["doing"] },
+  { title: "未着手", statuses: ["todo"] },
+  { title: "完了", statuses: ["done"] },
+];
+
+export function renderList(tasks: Task[], now: Date = new Date()): string {
+  const groups = GROUPS.map((g) => {
+    const items = tasks.filter((t) => g.statuses.includes(t.status));
+    if (items.length === 0) return null;
+    return html`<h2>${g.title}(${items.length})</h2>${items.map((t) => card(t, now))}`;
+  }).filter((g): g is Raw => g !== null);
+  return page(
+    "workbench",
+    html`<header><h1>workbench</h1><span class="quiet">${tasks.length} 件のタスク</span></header>
+${groups.length ? groups : html`<p class="empty">タスクはまだありません。セッションでファイルを変更すると、エージェントが登録します。</p>`}`,
+  );
+}
+
+export function renderTask(task: Task, now: Date = new Date()): string {
+  const buttons = STATUSES.map(
+    (s) => html`<button type="button" data-status="${s}" aria-pressed="${s === task.status ? "true" : "false"}" class="s-${s}">${STATUS_LABEL[s]}</button>`,
+  );
+  const log = [...task.log].reverse().map(
+    (e) => html`<li><div class="row"><span class="quiet">${e.at.slice(0, 16).replace("T", " ")}</span>
+      ${e.status ? badge(e.status) : null}<span class="quiet">${e.session ? e.session.slice(0, 8) : ""}</span></div>
+      <div>${e.text}</div></li>`,
+  );
+  return page(
+    `${task.title} · workbench`,
+    html`<header><h1>${task.title}</h1><a class="quiet" href="/">一覧へ</a></header>
+<div class="row">${badge(task.status)}<span class="quiet">${projectLabel(task.project)} · ${task.id} · 更新 ${ago(task.updated, now)}</span></div>
+<section class="block"><h3>目的</h3><p class="pre">${task.goal}</p></section>
+<section class="block"><h3>完了条件</h3><p class="pre">${task.done}</p></section>
+<section class="block"><h3>状態を変える</h3><form class="status">${buttons}</form></section>
+<section class="block"><h3>進捗(新しい順)</h3><ol class="log">${log}</ol></section>
+<p class="quiet">セッション: ${task.sessions.join(", ") || "なし"}</p>`,
+  );
+}

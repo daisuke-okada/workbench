@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { sessionStart, stop, type HookInput } from "./hooks.ts";
+import { startServer } from "./server.ts";
 import { insideWorkbench } from "./paths.ts";
 import { fingerprint, gitRoot, loadSession, saveSession } from "./session.ts";
 import {
@@ -17,6 +18,7 @@ const USAGE = `使い方:
   wb task link <ID>                     既存のタスクをこのセッションに紐づける
   wb progress "<テキスト>" [--status S]  このセッションのタスクに進捗を書く
   wb status <ID> <状態>                 タスクの状態を変える(人が使う)
+  wb serve [--port N]                   ブラウザの画面を開く(既定 http://127.0.0.1:4646)
   wb hook session-start | stop          Claude Code のフックから呼ばれる
 
 状態: todo / doing / waiting / review / done
@@ -121,6 +123,7 @@ export function main(argv: string[]): number {
       project: { type: "string" },
       status: { type: "string" },
       session: { type: "string" },
+      port: { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -190,6 +193,19 @@ export function main(argv: string[]): number {
     }
     case "hook":
       return runHook(sub);
+    case "serve": {
+      const port = Number(values.port ?? 4646);
+      if (!Number.isInteger(port) || port < 0 || port > 65535) throw new WbError(`ポート番号が不正です: ${values.port}`);
+      startServer(port).then(
+        ({ port: actual }) => console.log(`workbench: http://127.0.0.1:${actual} (Ctrl-C で終了)`),
+        (error: NodeJS.ErrnoException) => {
+          const hint = error.code === "EADDRINUSE" ? `ポート ${port} は使用中です。--port で別の番号を指定してください。` : error.message;
+          process.stderr.write(`wb: ${hint}\n`);
+          process.exitCode = 1;
+        },
+      );
+      return 0;
+    }
     default:
       throw new WbError(`知らないコマンドです: ${command}\n\n${USAGE}`);
   }

@@ -44,6 +44,7 @@
 ```bash
 wb ls                     # 返事待ち → 確認待ち → 進行中 → 未着手 の順に一覧
 wb show <ID>              # 目的、完了条件、進捗ログ
+wb serve                  # ブラウザの画面 http://127.0.0.1:4646(一覧・詳細・状態変更、自動更新)
 wb task new --title "..." --goal "..." --done "..."   # エージェントが登録
 wb progress "..." [--status waiting|review|done]      # エージェントが進捗を書く
 ```
@@ -53,7 +54,9 @@ wb progress "..." [--status waiting|review|done]      # エージェントが進
 - 記録は `~/dev/.workbench/tasks/<ID>.md`(人が読める Markdown)と `sessions/<ID>.json` です。個人的な内容なので git の管理外です。
 - 実行は Node 22.18 以上の型除去で、ビルドは不要です。
 
-今後、ブラウザの画面(`wb serve`)と、画面の入力欄からヘッドレスの `claude -p` でセッションを動かす機能を足します。API の従量課金にならないよう、起動時は必ず `ANTHROPIC_API_KEY` を外します。
+- `wb serve` は 127.0.0.1 にだけ公開し、ローカル以外の Host と、X-WB ヘッダの無い書き込みを拒否します。
+
+今後、画面の入力欄からヘッドレスの `claude -p` でセッションを動かす機能を足します。API の従量課金にならないよう、起動時は必ず `ANTHROPIC_API_KEY` を外します。
 
 ## GitHub ガード
 
