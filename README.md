@@ -2,8 +2,6 @@
 
 個人の開発と学習のプロジェクトをまとめる親ディレクトリです。AI エージェント(Claude Code)の動きを、ここ1か所から揃えます。
 
-考え方の元は、Lauren Tan のトーク [All Code Is Slop (Except Mine)](https://ai.engineer/talks/O_zcc6Xl12g-all-code-is-slop-except-mine) です。
-
 > エージェントに守らせたいことは文章で頼まず、仕組みで強制する。
 
 ルールファイルを書き足すのは最後の手段です。まず、型、lint、テスト、検証で、間違いを書けなくするか、書いたらすぐ分かるようにします。
