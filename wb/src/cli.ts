@@ -3,6 +3,7 @@ import { parseArgs } from "node:util";
 import { preBash, sessionStart, stop, type HookInput } from "./hooks.ts";
 import { listProjects } from "./launch.ts";
 import { DEFAULT_MINUTES, MAX_SENDBACKS, run } from "./runner.ts";
+import { stopAllPreviews } from "./preview.ts";
 import { startServer } from "./server.ts";
 import { insideWorkbench } from "./paths.ts";
 import { fingerprint, gitRoot, loadSession, saveSession, type Handoff } from "./session.ts";
@@ -246,7 +247,16 @@ export function main(argv: string[]): number {
       const port = Number(values.port ?? 4646);
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw new WbError(`ポート番号が不正です: ${values.port}`);
       startServer(port).then(
-        ({ port: actual }) => console.log(`workbench: http://127.0.0.1:${actual} (Ctrl-C で終了)`),
+        ({ port: actual }) => {
+          console.log(`workbench: http://127.0.0.1:${actual} (Ctrl-C で終了)`);
+          // 画面を閉じたら、「動かしてみる」で起動したアプリも止める
+          for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+            process.on(signal, () => {
+              stopAllPreviews();
+              process.exit(0);
+            });
+          }
+        },
         (error: NodeJS.ErrnoException) => {
           const hint = error.code === "EADDRINUSE" ? `ポート ${port} は使用中です。--port で別の番号を指定してください。` : error.message;
           process.stderr.write(`wb: ${hint}\n`);

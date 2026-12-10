@@ -8,6 +8,7 @@ import {
 import { addComment, addNote, commentLines, commentsSince } from "./comments.ts";
 import { listMockups, readMockupFile } from "./mockup.ts";
 import { PICK_SCRIPT } from "./pick.ts";
+import { defaultPreviewer, listPreviews, type Previewer } from "./preview.ts";
 import { loadRunState } from "./runner.ts";
 import { tasksDir } from "./paths.ts";
 import { NEW_PROJECT, renderList, renderTask } from "./render.ts";
@@ -32,7 +33,7 @@ function allowedHost(header: string | undefined, port: number): boolean {
 /** タスクの記録か自走の状態が変わると値が変わる。画面の自動更新に使う。 */
 export function stamp(launcher: Launcher = defaultLauncher): string {
   const runs = launcher.runs().map((r) => `${r.task}:${runLogStamp(r.task)}`);
-  const runPart = `${runs.join(",") || "idle"}|${loadQueue().map((q) => q.task).join(",")}`;
+  const runPart = `${runs.join(",") || "idle"}|${loadQueue().map((q) => q.task).join(",")}|${listPreviews().map((p) => p.project).join(",")}`;
   if (!existsSync(tasksDir())) return `0|${runPart}`;
   const files = readdirSync(tasksDir()).filter((f) => f.endsWith(".md"));
   const latest = files.reduce((max, f) => Math.max(max, statSync(join(tasksDir(), f)).mtimeMs), 0);
@@ -116,6 +117,7 @@ function runInfo(launcher: Launcher) {
 
 export async function handle(
   req: IncomingMessage, res: ServerResponse, port: number, launcher: Launcher = defaultLauncher, mockupPort: number | null = null,
+  previewer: Previewer = defaultPreviewer,
 ): Promise<void> {
   if (!allowedHost(req.headers.host, port)) return send(res, 403, "このサーバーはローカルからのみ使えます。");
   const url = new URL(req.url ?? "/", `http://${HOST}:${port}`);
@@ -129,6 +131,8 @@ export async function handle(
     if (req.method === "GET" && path === "/") {
       const view = {
         projects: listProjects(), templates: listTemplates(), runs: runInfo(launcher), queued: loadQueue().map((q) => q.task),
+        previews: previewer.list().map((p) => ({ project: p.project, url: p.url })),
+        previewable: listProjects().filter((p) => previewer.can(p)),
         selected: url.searchParams.get("project"),
       };
       return send(res, 200, renderList(sortForList(listTasks()), new Date(), view), htmlType);
@@ -159,7 +163,7 @@ export async function handle(
       return send(res, 200, JSON.stringify({ redirect: `/t/${task.id}` }), json);
     }
 
-    const detail = /^\/t\/([0-9]{8}-[0-9a-f]{4})(?:\/(status|run|stop|comment|note|unqueue))?$/.exec(path);
+    const detail = /^\/t\/([0-9]{8}-[0-9a-f]{4})(?:\/(status|run|stop|comment|note|unqueue|preview|unpreview))?$/.exec(path);
     if (detail?.[1]) {
       const id = detail[1];
       const action = detail[2];
@@ -170,13 +174,18 @@ export async function handle(
         const mockups = mockupBase ? { base: mockupBase, files: listMockups(task.project) } : null;
         const pending = commentLines(commentsSince(task, loadRunState(id)?.seen));
         const queued = loadQueue().some((q) => q.task === id);
-        const view = { running, queued, log: readRunLog(id), mockups, pending };
+        const preview = previewer.list().find((p) => p.project === task.project);
+        const view = {
+          running, queued, log: readRunLog(id), mockups, pending,
+          preview: preview ? { url: preview.url } : null, previewable: previewer.can(task.project),
+        };
         return send(res, 200, renderTask(task, new Date(), view), htmlType, mockupPort === null ? "'none'" : `http://${HOST}:${mockupPort}`);
       }
       if (req.method === "POST" && action === "status") {
         const status = parseStatus(field(await readJson(req), "status"));
         const task = loadTask(id);
         if (task.status !== status) addProgress(task, { text: `画面から状態を ${status} に変更`, session: null, status });
+        if (status === "done") previewer.stop(task.project);
         return send(res, 200, "{}", json);
       }
       if (req.method === "POST" && action === "comment") {
@@ -192,8 +201,20 @@ export async function handle(
           launcher.stop(running);
           addProgress(loadTask(id), { text: "あなた: 指示を渡すため、画面から自走を止めた", session: null });
         }
+        // 自走中にエージェントが自分で起動して確かめるとき、ポートやデータがぶつからないように止めておく
+        previewer.stop(loadTask(id).project);
         const result = startRun(launcher, id, field(body, "message"));
         return send(res, 200, JSON.stringify({ result }), json);
+      }
+      if (req.method === "POST" && action === "preview") {
+        const task = loadTask(id);
+        if (launcher.runs().some((r) => r.task === id)) throw new WbError("自走中は動かせません。エージェントが書き換えている最中です。");
+        const preview = await previewer.start(task.project);
+        return send(res, 200, JSON.stringify({ url: preview.url }), json);
+      }
+      if (req.method === "POST" && action === "unpreview") {
+        previewer.stop(loadTask(id).project);
+        return send(res, 200, "{}", json);
       }
       if (req.method === "POST" && action === "note") {
         addNote(loadTask(id), field(await readJson(req), "message"));
@@ -236,7 +257,9 @@ function onError(res: ServerResponse) {
 }
 
 /** 画面のサーバーと、モックアップ用のサーバー(空いているポート)を立てる。画面を閉じると両方閉じる。 */
-export async function startServer(port: number, launcher: Launcher = defaultLauncher): Promise<{ server: Server; port: number; mockupPort: number }> {
+export async function startServer(
+  port: number, launcher: Launcher = defaultLauncher, previewer: Previewer = defaultPreviewer,
+): Promise<{ server: Server; port: number; mockupPort: number }> {
   let mainPort = 0;
   let mockupPort = 0;
   const mockupServer = createServer((req, res) => {
@@ -247,7 +270,7 @@ export async function startServer(port: number, launcher: Launcher = defaultLaun
     }
   });
   const server = createServer((req, res) => {
-    handle(req, res, mainPort, launcher, mockupPort).catch(onError(res));
+    handle(req, res, mainPort, launcher, mockupPort, previewer).catch(onError(res));
   });
   mockupPort = await listen(mockupServer, 0);
   try {

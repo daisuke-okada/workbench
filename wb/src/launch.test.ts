@@ -8,6 +8,7 @@ import { execFileSync } from "node:child_process";
 import { activeRuns, groupOf, listProjects, listTemplates, loadQueue, MAX_RUNS, pumpQueue, runLogPath, spawnRun, type ActiveRun } from "./launch.ts";
 import { needsYou } from "./guard.ts";
 import { renderList, renderTask } from "./render.ts";
+import type { Preview, Previewer } from "./preview.ts";
 import { startServer, type Launcher } from "./server.ts";
 import { main } from "./cli.ts";
 import { createTask, loadTask, WbError } from "./task.ts";
@@ -39,11 +40,26 @@ const launcher: Launcher = {
     runs = runs.filter((r) => r !== run);
   },
 };
+let previews: Preview[] = [];
+const previewer: Previewer = {
+  list: () => previews,
+  can: (project) => project === "apps/kakeibo",
+  start: async (project) => {
+    const p = { project, pid: 1, port: 5555, url: "http://127.0.0.1:5555/?setup=x", startedAt: "2026-12-11T00:00:00+09:00" };
+    previews = [p];
+    return p;
+  },
+  stop: (project) => {
+    const had = previews.some((p) => p.project === project);
+    previews = previews.filter((p) => p.project !== project);
+    return had;
+  },
+};
 const runningAs = (task: { id: string; project: string }, pid = 4242): ActiveRun =>
   ({ pid, task: task.id, project: task.project, startedAt: "2026-12-11T00:00:00+09:00" });
 
 before(async () => {
-  ({ server, port } = await startServer(0, launcher));
+  ({ server, port } = await startServer(0, launcher, previewer));
 });
 after(() => server.close());
 beforeEach(() => {
@@ -52,6 +68,7 @@ beforeEach(() => {
   mkdirSync(join(home, "learn", "lean"), { recursive: true });
   process.env.WB_HOME = home;
   runs = [];
+  previews = [];
   started.length = 0;
   stopped.length = 0;
   return () => rmSync(home, { recursive: true, force: true });
@@ -177,7 +194,7 @@ test("画面から自走を止めると、記録に残してあなたの番に�
 
 test("詳細画面は、自走中なら止めるボタンと指示欄、順番待ちならやめるボタン、あなたの番なら返事欄を出す", () => {
   const task = make("waiting");
-  const base = { running: false, queued: false, log: "", mockups: null, pending: [] };
+  const base = { running: false, queued: false, log: "", mockups: null, pending: [], preview: null, previewable: false };
   const runningPage = renderTask(task, new Date(), { ...base, running: true, log: "実働を起動 <b>" });
   assert.ok(runningPage.includes("止める"));
   assert.ok(runningPage.includes("次の区切りで伝える"));
@@ -193,7 +210,7 @@ test("一覧は自走中・順番待ちを先頭にまとめ、カードから�
   const review = make("review");
   const now = new Date("2026-12-11T00:12:00+09:00");
   const page = renderList([waiting, review, queued, running], now, {
-    projects: ["."], templates: [], queued: [queued.id],
+    projects: ["."], templates: [], queued: [queued.id], previews: [], previewable: [],
     runs: [{ task: running.id, startedAt: "2026-12-11T00:00:00+09:00", last: "00:11:00 実働エージェントを再開します" }],
   });
   assert.ok(page.indexOf("自走中・順番待ち(2)") < page.indexOf("あなたの番"));
@@ -230,7 +247,7 @@ test("雛形はアプリ(TypeScript)と学習(Lean)。作成先は apps/ と lea
   assert.ok(listTemplates().includes("learn/lean"));
   assert.equal(groupOf("app/ts"), "apps");
   assert.equal(groupOf("learn/lean"), "learn");
-  const page = renderList([], new Date(), { projects: ["."], templates: listTemplates(), runs: [], queued: [] });
+  const page = renderList([], new Date(), { projects: ["."], templates: listTemplates(), runs: [], queued: [], previews: [], previewable: [] });
   assert.ok(page.includes("新しいプロジェクト"));
   assert.ok(page.includes("アプリ(TypeScript)"));
 });
@@ -258,7 +275,7 @@ test("自走中にコミットの作者は変えさせない", () => {
 });
 
 test("タスクの欄は、プロジェクトを選ばないと作れない。既定で workbench を選ばない", async () => {
-  const page = renderList([], new Date(), { projects: listProjects(), templates: listTemplates(), runs: [], queued: [] });
+  const page = renderList([], new Date(), { projects: listProjects(), templates: listTemplates(), runs: [], queued: [], previews: [], previewable: [] });
   assert.match(page, /<option value="" selected disabled>選んでください<\/option>/);
   assert.ok(page.includes("workbench 自体(この仕組みの改修)"));
   assert.ok(page.includes("＋ 新しいプロジェクトを作る"));
@@ -282,4 +299,36 @@ test("タスクのプロジェクトは後から変えられる。知らない�
   quiet(() => main(["task", "edit", task.id, "--project", "learn/lean"]));
   assert.equal(loadTask(task.id).project, "learn/lean");
   assert.throws(() => quiet(() => main(["task", "edit", task.id, "--project", "apps/nothing"])), WbError);
+});
+
+test("動かしてみる: 起動して開く URL を返す。自走中は動かさない。完了や自走で止める", async () => {
+  const task = make("review");
+  const res = await post(`/t/${task.id}/preview`, {});
+  assert.equal(res.status, 200);
+  assert.equal(JSON.parse(res.body).url, "http://127.0.0.1:5555/?setup=x");
+
+  assert.equal((await post(`/t/${task.id}/unpreview`, {})).status, 200);
+  assert.deepEqual(previews, []);
+
+  await post(`/t/${task.id}/preview`, {});
+  await post(`/t/${task.id}/run`, { message: "直して" });
+  assert.deepEqual(previews, [], "自走させるときは止める");
+  assert.equal((await post(`/t/${task.id}/preview`, {})).status, 400, "自走中は動かさない");
+
+  const other = make("review");
+  await post(`/t/${other.id}/preview`, {});
+  await post(`/t/${other.id}/status`, { status: "done" });
+  assert.deepEqual(previews, [], "完了にしたら止める");
+});
+
+test("一覧のカードに、動かしてみる/開く/アプリを止めるを出す", () => {
+  const task = make("review");
+  const base = { projects: ["."], templates: [], runs: [], queued: [] };
+  const idle = renderList([task], new Date(), { ...base, previews: [], previewable: ["apps/kakeibo"] });
+  assert.ok(idle.includes(`data-post="/t/${task.id}/preview" data-open`));
+  const on = renderList([task], new Date(), { ...base, previews: [{ project: "apps/kakeibo", url: "http://127.0.0.1:5555/" }], previewable: ["apps/kakeibo"] });
+  assert.ok(on.includes('href="http://127.0.0.1:5555/"'));
+  assert.ok(on.includes(`data-post="/t/${task.id}/unpreview"`));
+  const none = renderList([task], new Date(), { ...base, previews: [], previewable: [] });
+  assert.ok(!none.includes(`/t/${task.id}/preview`), "npm start が無ければ出さない");
 });
