@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import { execFileSync } from "node:child_process";
-import { currentRun, groupOf, listProjects, listTemplates, runLogPath, spawnRun, type ActiveRun } from "./launch.ts";
+import { activeRuns, groupOf, listProjects, listTemplates, loadQueue, MAX_RUNS, pumpQueue, runLogPath, spawnRun, type ActiveRun } from "./launch.ts";
 import { needsYou } from "./guard.ts";
 import { renderList, renderTask } from "./render.ts";
 import { startServer, type Launcher } from "./server.ts";
@@ -25,18 +25,22 @@ const quiet = <T>(fn: () => T): T => {
 let home: string;
 let server: Server;
 let port: number;
-let running: ActiveRun | null = null;
+let runs: ActiveRun[] = [];
 const started: { task: string; message: string | undefined }[] = [];
 const stopped: ActiveRun[] = [];
 const launcher: Launcher = {
-  current: () => running,
+  runs: () => runs,
   start: (task, message) => {
     started.push({ task, message });
+    runs = [...runs, { pid: 100 + runs.length, task, project: loadTask(task).project, startedAt: "2026-12-11T00:00:00+09:00" }];
   },
   stop: (run) => {
     stopped.push(run);
+    runs = runs.filter((r) => r !== run);
   },
 };
+const runningAs = (task: { id: string; project: string }, pid = 4242): ActiveRun =>
+  ({ pid, task: task.id, project: task.project, startedAt: "2026-12-11T00:00:00+09:00" });
 
 before(async () => {
   ({ server, port } = await startServer(0, launcher));
@@ -47,7 +51,7 @@ beforeEach(() => {
   mkdirSync(join(home, "apps", "kakeibo"), { recursive: true });
   mkdirSync(join(home, "learn", "lean"), { recursive: true });
   process.env.WB_HOME = home;
-  running = null;
+  runs = [];
   started.length = 0;
   stopped.length = 0;
   return () => rmSync(home, { recursive: true, force: true });
@@ -69,8 +73,8 @@ function post(path: string, body: unknown, headers: Record<string, string> = { "
   });
 }
 
-const make = (status: "todo" | "waiting" | "done" = "todo") =>
-  createTask({ title: "入力画面", goal: "家計簿を付けやすくする", done: "入力できる", project: "apps/kakeibo", status });
+const make = (status: "todo" | "waiting" | "review" | "done" = "todo", project = "apps/kakeibo") =>
+  createTask({ title: "入力画面", goal: "家計簿を付けやすくする", done: "入力できる", project, status });
 
 test("プロジェクトは apps/ learn/ の下のフォルダ(_ で始まるものを除く)と、最後に workbench 自体", () => {
   mkdirSync(join(home, "apps", "_mockups"), { recursive: true });
@@ -98,14 +102,61 @@ test("返事を渡して再開する。改行は1行にまとめる", async () =
   assert.deepEqual(started, [{ task: task.id, message: "案 A で 急がなくていい" }]);
 });
 
-test("自走中は別のタスクを始めない。完了したタスクも始めない", async () => {
+test("別のプロジェクトなら並列に始める。同じプロジェクトなら順番待ちに並べ、空いたら始める", async () => {
+  const a = make();
+  const b = make("todo", "learn/lean");
+  const c = make();
+  assert.equal(JSON.parse((await post(`/t/${a.id}/run`, {})).body).result, "started");
+  assert.equal(JSON.parse((await post(`/t/${b.id}/run`, {})).body).result, "started");
+  assert.equal(JSON.parse((await post(`/t/${c.id}/run`, { message: "急ぎで" })).body).result, "queued");
+  assert.deepEqual(started.map((s) => s.task), [a.id, b.id]);
+  assert.deepEqual(loadQueue().map((q) => q.task), [c.id]);
+
+  assert.equal((await post(`/t/${a.id}/stop`, {})).status, 200);
+  assert.deepEqual(started.at(-1), { task: c.id, message: "急ぎで" }, "止めて空いたら順番待ちを始める");
+  assert.deepEqual(loadQueue(), []);
+});
+
+test("同時に自走できるのは上限まで。超えた分は順番待ち", async () => {
+  for (let i = 0; i < MAX_RUNS; i++) {
+    mkdirSync(join(home, "apps", `p${i}`), { recursive: true });
+    runs.push(runningAs(make("todo", `apps/p${i}`)));
+  }
   const task = make();
-  running = { pid: 1, task: "20990101-aaaa" };
-  assert.equal((await post(`/t/${task.id}/run`, {})).status, 400);
-  running = null;
+  assert.equal(JSON.parse((await post(`/t/${task.id}/run`, {})).body).result, "queued");
+  assert.deepEqual(pumpQueue(launcher), [], "空くまで始めない");
+  runs.pop();
+  assert.deepEqual(pumpQueue(launcher), [task.id]);
+});
+
+test("完了したタスクと、自走中のタスクは始めない", async () => {
   const done = make("done");
   assert.equal((await post(`/t/${done.id}/run`, {})).status, 400);
+  const task = make();
+  runs.push(runningAs(task));
+  assert.equal((await post(`/t/${task.id}/run`, {})).status, 400);
   assert.equal(started.length, 0);
+});
+
+test("順番待ちはやめられる", async () => {
+  const task = make();
+  runs.push(runningAs(make()));
+  await post(`/t/${task.id}/run`, {});
+  assert.equal((await post(`/t/${task.id}/unqueue`, {})).status, 200);
+  assert.deepEqual(loadQueue(), []);
+  assert.equal((await post(`/t/${task.id}/unqueue`, {})).status, 400);
+});
+
+test("自走中への指示は記録に残し、「止めてすぐ伝える」は止めてから指示つきで再開する", async () => {
+  const task = make();
+  runs.push(runningAs(task));
+  assert.equal((await post(`/t/${task.id}/note`, { message: "色は\n控えめに" })).status, 200);
+  assert.equal(loadTask(task.id).log.at(-1)?.text, "あなた: [指示] 色は 控えめに");
+  assert.equal((await post(`/t/${task.id}/note`, { message: " " })).status, 400);
+
+  assert.equal((await post(`/t/${task.id}/run`, { message: "今すぐ直して", interrupt: true })).status, 200);
+  assert.equal(stopped.length, 1);
+  assert.deepEqual(started, [{ task: task.id, message: "今すぐ直して" }]);
 });
 
 test("X-WB ヘッダの無い起動は拒否する(CSRF 対策)", async () => {
@@ -116,36 +167,58 @@ test("X-WB ヘッダの無い起動は拒否する(CSRF 対策)", async () => {
 
 test("画面から自走を止めると、記録に残してあなたの番にする", async () => {
   const task = make();
-  running = { pid: 4242, task: task.id };
+  runs.push(runningAs(task));
   assert.equal((await post(`/t/${task.id}/stop`, {})).status, 200);
-  assert.deepEqual(stopped, [{ pid: 4242, task: task.id }]);
+  assert.deepEqual(stopped, [runningAs(task)]);
   assert.equal(loadTask(task.id).status, "waiting");
   const other = make();
   assert.equal((await post(`/t/${other.id}/stop`, {})).status, 400);
 });
 
-test("詳細画面は、自走中なら止めるボタン、あなたの番なら返事欄を出す", () => {
+test("詳細画面は、自走中なら止めるボタンと指示欄、順番待ちならやめるボタン、あなたの番なら返事欄を出す", () => {
   const task = make("waiting");
-  const runningPage = renderTask(task, new Date(), { running: true, busy: true, log: "実働を起動 <b>", mockups: null, pending: [] });
+  const base = { running: false, queued: false, log: "", mockups: null, pending: [] };
+  const runningPage = renderTask(task, new Date(), { ...base, running: true, log: "実働を起動 <b>" });
   assert.ok(runningPage.includes("止める"));
+  assert.ok(runningPage.includes("次の区切りで伝える"));
   assert.ok(runningPage.includes("実働を起動 &lt;b&gt;"));
-  const replyPage = renderTask(task, new Date(), { running: false, busy: false, log: "", mockups: null, pending: [] });
-  assert.ok(replyPage.includes("返事して再開"));
-  const busyPage = renderTask(make(), new Date(), { running: false, busy: true, log: "", mockups: null, pending: [] });
-  assert.ok(busyPage.includes("別のタスクが自走中です"));
+  assert.ok(renderTask(task, new Date(), { ...base, queued: true }).includes("順番待ちをやめる"));
+  assert.ok(renderTask(task, new Date(), base).includes("返事して再開"));
+});
+
+test("一覧は自走中・順番待ちを先頭にまとめ、カードから状態に合った操作を出す", () => {
+  const running = make();
+  const queued = make();
+  const waiting = make("waiting");
+  const review = make("review");
+  const now = new Date("2026-12-11T00:12:00+09:00");
+  const page = renderList([waiting, review, queued, running], now, {
+    projects: ["."], templates: [], queued: [queued.id],
+    runs: [{ task: running.id, startedAt: "2026-12-11T00:00:00+09:00", last: "00:11:00 実働エージェントを再開します" }],
+  });
+  assert.ok(page.indexOf("自走中・順番待ち(2)") < page.indexOf("あなたの番"));
+  assert.ok(page.includes("自走中 12分"));
+  assert.ok(page.includes("00:11:00 実働エージェントを再開します"));
+  assert.ok(page.includes(`data-post="/t/${running.id}/note"`));
+  assert.ok(page.includes(`data-post="/t/${queued.id}/unqueue"`));
+  assert.ok(page.includes(`data-post="/t/${waiting.id}/run"`));
+  assert.ok(page.includes(`data-post="/t/${review.id}/status"`), "確認待ちは一覧から完了にできる");
+  assert.ok(!page.includes(`data-post="/t/${waiting.id}/status"`));
 });
 
 test("止まったプロセスのロックは自走中とみなさない", () => {
-  mkdirSync(join(home, ".workbench"), { recursive: true });
-  writeFileSync(join(home, ".workbench", "run.lock"), JSON.stringify({ pid: 2_147_483_000, task: "x" }));
-  assert.equal(currentRun(), null);
-  writeFileSync(join(home, ".workbench", "run.lock"), JSON.stringify({ pid: process.pid, task: "x" }));
-  assert.equal(currentRun()?.task, "x");
+  mkdirSync(join(home, ".workbench", "runs"), { recursive: true });
+  const lock = (pid: number, task: string) =>
+    writeFileSync(join(home, ".workbench", "runs", `${task}.lock`), JSON.stringify({ pid, task, project: ".", startedAt: "2026-12-11T00:00:00+09:00" }));
+  lock(2_147_483_000, "dead");
+  lock(process.pid, "alive");
+  assert.deepEqual(activeRuns().map((r) => r.task), ["alive"]);
 });
 
 test("切り離して起動した wb run の出力は、タスクごとのログに残る", async () => {
-  spawnRun("20990101-ffff");
-  const path = runLogPath("20990101-ffff");
+  const task = make("done");
+  spawnRun(task.id);
+  const path = runLogPath(task.id);
   for (let i = 0; i < 100 && !(existsSync(path) && readFileSync(path, "utf8").includes("wb:")); i++) {
     await new Promise((r) => setTimeout(r, 50));
   }
@@ -157,7 +230,7 @@ test("雛形はアプリ(TypeScript)と学習(Lean)。作成先は apps/ と lea
   assert.ok(listTemplates().includes("learn/lean"));
   assert.equal(groupOf("app/ts"), "apps");
   assert.equal(groupOf("learn/lean"), "learn");
-  const page = renderList([], new Date(), { projects: ["."], templates: listTemplates(), running: null });
+  const page = renderList([], new Date(), { projects: ["."], templates: listTemplates(), runs: [], queued: [] });
   assert.ok(page.includes("新しいプロジェクト"));
   assert.ok(page.includes("アプリ(TypeScript)"));
 });
@@ -185,7 +258,7 @@ test("自走中にコミットの作者は変えさせない", () => {
 });
 
 test("タスクの欄は、プロジェクトを選ばないと作れない。既定で workbench を選ばない", async () => {
-  const page = renderList([], new Date(), { projects: listProjects(), templates: listTemplates(), running: null });
+  const page = renderList([], new Date(), { projects: listProjects(), templates: listTemplates(), runs: [], queued: [] });
   assert.match(page, /<option value="" selected disabled>選んでください<\/option>/);
   assert.ok(page.includes("workbench 自体(この仕組みの改修)"));
   assert.ok(page.includes("＋ 新しいプロジェクトを作る"));

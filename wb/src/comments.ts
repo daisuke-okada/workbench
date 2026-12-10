@@ -1,7 +1,12 @@
 import { addProgress, WbError, type LogEntry, type Task } from "./task.ts";
 
-/** 画面からモックアップなどに付けたコメント。進捗の記録に残し、次の自走の開始時に実働エージェントへ渡す。 */
+/**
+ * 画面からのコメント(モックアップへ)と指示(自走中のタスクへ)。進捗の記録に残し、
+ * 次に実働エージェントへ話しかけるとき(再開・差し戻し)にまとめて渡す。
+ */
 export const COMMENT_PREFIX = "あなた: [コメント] ";
+export const NOTE_PREFIX = "あなた: [指示] ";
+const PREFIXES = [COMMENT_PREFIX, NOTE_PREFIX];
 
 export interface CommentInput {
   /** どの画面か(mockup/ からの相対パス)。分からなければ空 */
@@ -20,11 +25,17 @@ export function addComment(task: Task, input: CommentInput): Task {
   return addProgress(task, { text: `${COMMENT_PREFIX}${where ? `${where}: ` : ""}${text}`, session: null });
 }
 
-/** seen 番目より後に付いたコメント(seen が無ければすべて)。 */
+export function addNote(task: Task, text: string): Task {
+  const flatText = flat(text);
+  if (!flatText) throw new WbError("指示を書いてください。");
+  return addProgress(task, { text: `${NOTE_PREFIX}${flatText}`, session: null });
+}
+
+/** seen 番目より後に付いたコメントと指示(seen が無ければすべて)。 */
 export function commentsSince(task: Task, seen: number | undefined): LogEntry[] {
-  return task.log.slice(seen ?? 0).filter((e) => e.session === null && e.text.startsWith(COMMENT_PREFIX));
+  return task.log.slice(seen ?? 0).filter((e) => e.session === null && PREFIXES.some((p) => e.text.startsWith(p)));
 }
 
 export function commentLines(entries: readonly LogEntry[]): string[] {
-  return entries.map((e) => `- ${e.text.slice(COMMENT_PREFIX.length)}`);
+  return entries.map((e) => `- ${e.text.replace(/^あなた: /, "")}`);
 }

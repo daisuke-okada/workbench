@@ -1,9 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { currentRun, lockPath } from "./launch.ts";
+import { activeRuns, blockedBy, defaultLauncher, pumpQueue, writeRunLock } from "./launch.ts";
 import { dataDir, projectDir } from "./paths.ts";
 import { fingerprint, gitRoot, loadSession, saveSession, type Handoff, type SessionRecord } from "./session.ts";
 import { commentLines, commentsSince } from "./comments.ts";
@@ -113,6 +113,8 @@ export interface RunDeps {
   log(line: string): void;
   now(): number;
   newId(): string;
+  /** 自走が終わったあと。順番待ちのタスクを始める */
+  after(): void;
 }
 
 /** WB_CLAUDE、公式インストーラーの置き場所、PATH の順に探す。画面から起動したときは PATH が通っていないことがある。 */
@@ -123,6 +125,9 @@ export function claudeBin(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 export const defaultDeps: RunDeps = {
+  after() {
+    pumpQueue(defaultLauncher);
+  },
   claude(args, cwd, timeoutMs) {
     const r = spawnSync(claudeBin(), args, {
       cwd, env: claudeEnv(process.env), encoding: "utf8", timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024,
@@ -175,13 +180,15 @@ function saveRunState(taskId: string, state: RunState): void {
   writeFileSync(join(runsDir(), `${taskId}.json`), `${JSON.stringify(state)}\n`);
 }
 
-/** 自走は同時に1つだけ。動いているプロセスが持つロックがあれば始めない。 */
-function acquireLock(taskId: string): () => void {
-  const held = currentRun();
-  if (held) throw new WbError(`タスク ${held.task} が自走中です(pid ${held.pid})。同時に自走できるのは1つだけです。`);
-  mkdirSync(dataDir(), { recursive: true });
-  writeFileSync(lockPath(), JSON.stringify({ pid: process.pid, task: taskId }));
-  return () => rmSync(lockPath(), { force: true });
+/**
+ * 同じタスク・同じプロジェクトの自走があるか、上限に達していれば始めない。
+ * 画面から起動したときは起動元が先に自分の pid でロックを書いているので、それは数えない。
+ */
+function acquireLock(task: Task): () => void {
+  const others = activeRuns().filter((r) => r.pid !== process.pid);
+  const reason = blockedBy(task.id, task.project, others);
+  if (reason) throw new WbError(reason);
+  return writeRunLock({ pid: process.pid, task: task.id, project: task.project, startedAt: nowIso() });
 }
 
 // ---- プロンプト ----
@@ -196,6 +203,16 @@ function firstPrompt(task: Task, message: string | undefined): string {
     ...(message ? [`あなたからの指示: ${message}`] : []),
     "区切りごとに wb progress で進捗を書いてください。止まってよいのは、wb progress --status waiting か --status review で「あなたの番」を宣言したときだけです。",
   ].join("\n");
+}
+
+function notesPart(task: Task, seen: number | undefined): string[] {
+  const notes = commentsSince(task, seen);
+  return notes.length ? ["画面でもらったコメントと指示(古い順):", ...commentLines(notes)] : [];
+}
+
+/** claude が Pro プランの利用上限で止まったか。勝手に再試行はせず、人に返す。 */
+export function isUsageLimit(result: ClaudeResult): boolean {
+  return (!result.ok || result.text.length < 300) && /usage limit|hit your (usage )?limit|(5-hour|weekly) limit|limit reached/i.test(result.text);
 }
 
 const NUDGE =
@@ -259,11 +276,12 @@ function newRecord(id: string, cwd: string, task: Task, role: "worker" | "superv
 }
 
 export function run(options: RunOptions, deps: RunDeps = defaultDeps): RunOutcome {
-  const release = acquireLock(options.taskId);
+  const release = acquireLock(loadTask(options.taskId));
   try {
     return runLocked(options, deps);
   } finally {
     release();
+    deps.after();
   }
 }
 
@@ -285,17 +303,23 @@ function runLocked(options: RunOptions, deps: RunDeps): RunOutcome {
     saveRunState(task.id, state?.seen === undefined ? { worker } : { worker, seen: state.seen });
   }
 
-  const comments = commentsSince(task, state?.seen);
-  const commentPart = comments.length ? ["画面でもらったコメント(古い順):", ...commentLines(comments)] : [];
   let message = resume
-    ? [options.message ? `あなたからの返事です: ${options.message}` : "続けてください。", ...commentPart].join("\n")
-    : [firstPrompt(task, options.message), ...commentPart].join("\n");
-  const markSeen = () => saveRunState(task.id, { worker, seen: loadTask(task.id).log.length });
+    ? [options.message ? `あなたからの返事です: ${options.message}` : "続けてください。", ...notesPart(task, state?.seen)].join("\n")
+    : [firstPrompt(task, options.message), ...notesPart(task, state?.seen)].join("\n");
   task = addProgress(task, {
     text: options.message ? `あなた: ${options.message}` : "wb run で自走を開始",
     session: null,
     status: "doing",
   });
+  // ここまでのコメントと指示は渡した。以降に画面で付いたものは、次に実働へ話しかけるときに渡す
+  let seen = task.log.length;
+  const takeNotes = (): string[] => {
+    const current = loadTask(task.id);
+    const part = notesPart(current, seen);
+    seen = current.log.length;
+    return part;
+  };
+  const markSeen = () => saveRunState(task.id, { worker, seen });
 
   let sendbacks = 0;
   const stopHere = (text: string): RunOutcome => {
@@ -316,6 +340,7 @@ function runLocked(options: RunOptions, deps: RunDeps): RunOutcome {
     const result = deps.claude(workerArgs(message, worker, resume), cwd, remaining);
     resume = true;
     if (result.timedOut) return stopHere(`時間の上限(${options.minutes ?? DEFAULT_MINUTES}分)に達したので止めました。`);
+    if (isUsageLimit(result)) return stopHere(`Claude の利用上限に達したので止めました。${oneLine(result.text)}`);
 
     const handoff = loadSession(worker)?.handoff ?? null;
     let next: string;
@@ -328,9 +353,11 @@ function runLocked(options: RunOptions, deps: RunDeps): RunOutcome {
       deps.log(`宣言: ${handoff.status} ${handoff.text}`);
       const supervisor = deps.newId();
       saveSession(newRecord(supervisor, cwd, task, "supervisor"));
-      const verdict = parseVerdict(
-        deps.claude(supervisorArgs(supervisorPrompt(loadTask(task.id), handoff, result.text, deps.verify(cwd)), supervisor), cwd, Math.max(deadline - deps.now(), 60_000)).text,
+      const review = deps.claude(
+        supervisorArgs(supervisorPrompt(loadTask(task.id), handoff, result.text, deps.verify(cwd)), supervisor), cwd, Math.max(deadline - deps.now(), 60_000),
       );
+      if (isUsageLimit(review)) return stopHere(`Claude の利用上限に達したので止めました。${oneLine(review.text)}`);
+      const verdict = parseVerdict(review.text);
       if (verdict.decision === "user") {
         const status = handoff.status === "waiting" ? "waiting" : "review";
         addProgress(loadTask(task.id), { text: `監視: 承認。${verdict.reason}`, session: null, status });
@@ -344,7 +371,7 @@ function runLocked(options: RunOptions, deps: RunDeps): RunOutcome {
       next = `監視エージェントからの差し戻しです。\n理由: ${verdict.reason}\n指示: ${verdict.instruction || "宣言の前に、足りないところを進めてください。"}`;
     }
     sendbacks += 1;
-    message = next;
+    message = [next, ...takeNotes()].join("\n");
   }
 }
 

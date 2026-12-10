@@ -2,9 +2,10 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import {
-  createProject, currentRun, listProjects, listTemplates, readRunLog, runLogStamp, spawnRun, stopRun, type ActiveRun,
+  createProject, defaultLauncher, dequeue, listProjects, listTemplates, loadQueue, pumpQueue, readRunLog, requestRun, runLogStamp,
+  type Launcher,
 } from "./launch.ts";
-import { addComment, commentLines, commentsSince } from "./comments.ts";
+import { addComment, addNote, commentLines, commentsSince } from "./comments.ts";
 import { listMockups, readMockupFile } from "./mockup.ts";
 import { PICK_SCRIPT } from "./pick.ts";
 import { loadRunState } from "./runner.ts";
@@ -22,14 +23,7 @@ import { addProgress, createTask, listTasks, loadTask, parseStatus, sortForList,
  */
 export const HOST = "127.0.0.1";
 
-/** 自走の起動と停止。テストでは差し替える。 */
-export interface Launcher {
-  current(): ActiveRun | null;
-  start(taskId: string, message?: string): void;
-  stop(run: ActiveRun): void;
-}
-
-export const defaultLauncher: Launcher = { current: currentRun, start: spawnRun, stop: stopRun };
+export { defaultLauncher, type Launcher };
 
 function allowedHost(header: string | undefined, port: number): boolean {
   return header === `127.0.0.1:${port}` || header === `localhost:${port}`;
@@ -37,8 +31,8 @@ function allowedHost(header: string | undefined, port: number): boolean {
 
 /** タスクの記録か自走の状態が変わると値が変わる。画面の自動更新に使う。 */
 export function stamp(launcher: Launcher = defaultLauncher): string {
-  const run = launcher.current();
-  const runPart = run ? `${run.task}:${runLogStamp(run.task)}` : "idle";
+  const runs = launcher.runs().map((r) => `${r.task}:${runLogStamp(r.task)}`);
+  const runPart = `${runs.join(",") || "idle"}|${loadQueue().map((q) => q.task).join(",")}`;
   if (!existsSync(tasksDir())) return `0|${runPart}`;
   const files = readdirSync(tasksDir()).filter((f) => f.endsWith(".md"));
   const latest = files.reduce((max, f) => Math.max(max, statSync(join(tasksDir(), f)).mtimeMs), 0);
@@ -109,12 +103,15 @@ function field(body: Record<string, unknown>, key: string): string {
   return typeof value === "string" ? value : "";
 }
 
-function startRun(launcher: Launcher, taskId: string, message: string): void {
-  const running = launcher.current();
-  if (running) throw new WbError(`タスク ${running.task} が自走中です。同時に自走できるのは1つだけです。`);
+/** 自走させる(始められなければ順番待ち)。改行は1行にまとめる。 */
+function startRun(launcher: Launcher, taskId: string, message: string): "started" | "queued" {
   const trimmed = message.replace(/\s*\n\s*/g, " ").trim();
-  if (trimmed) launcher.start(taskId, trimmed);
-  else launcher.start(taskId);
+  return trimmed ? requestRun(launcher, taskId, trimmed) : requestRun(launcher, taskId);
+}
+
+/** 一覧のカードに出す、自走の様子。 */
+function runInfo(launcher: Launcher) {
+  return launcher.runs().map((r) => ({ task: r.task, startedAt: r.startedAt, last: readRunLog(r.task, 1) }));
 }
 
 export async function handle(
@@ -130,11 +127,17 @@ export async function handle(
 
   try {
     if (req.method === "GET" && path === "/") {
-      const running = launcher.current()?.task ?? null;
-      const view = { projects: listProjects(), templates: listTemplates(), running, selected: url.searchParams.get("project") };
+      const view = {
+        projects: listProjects(), templates: listTemplates(), runs: runInfo(launcher), queued: loadQueue().map((q) => q.task),
+        selected: url.searchParams.get("project"),
+      };
       return send(res, 200, renderList(sortForList(listTasks()), new Date(), view), htmlType);
     }
-    if (req.method === "GET" && path === "/api/stamp") return send(res, 200, stamp(launcher));
+    if (req.method === "GET" && path === "/api/stamp") {
+      // 画面を開いている間は、止まったプロセスの分も含めて順番待ちを進める
+      pumpQueue(launcher);
+      return send(res, 200, stamp(launcher));
+    }
     if (req.method === "GET" && path === "/api/tasks") return send(res, 200, JSON.stringify(sortForList(listTasks())), json);
     if (req.method === "POST" && path === "/projects") {
       const body = await readJson(req);
@@ -156,17 +159,18 @@ export async function handle(
       return send(res, 200, JSON.stringify({ redirect: `/t/${task.id}` }), json);
     }
 
-    const detail = /^\/t\/([0-9]{8}-[0-9a-f]{4})(?:\/(status|run|stop|comment))?$/.exec(path);
+    const detail = /^\/t\/([0-9]{8}-[0-9a-f]{4})(?:\/(status|run|stop|comment|note|unqueue))?$/.exec(path);
     if (detail?.[1]) {
       const id = detail[1];
       const action = detail[2];
       if (req.method === "GET" && !action) {
-        const running = launcher.current();
+        const running = launcher.runs().some((r) => r.task === id);
         const task = loadTask(id);
         const mockupBase = mockupPort === null ? null : `http://${HOST}:${mockupPort}/t/${id}/`;
         const mockups = mockupBase ? { base: mockupBase, files: listMockups(task.project) } : null;
         const pending = commentLines(commentsSince(task, loadRunState(id)?.seen));
-        const view = { running: running?.task === id, busy: running !== null, log: readRunLog(id), mockups, pending };
+        const queued = loadQueue().some((q) => q.task === id);
+        const view = { running, queued, log: readRunLog(id), mockups, pending };
         return send(res, 200, renderTask(task, new Date(), view), htmlType, mockupPort === null ? "'none'" : `http://${HOST}:${mockupPort}`);
       }
       if (req.method === "POST" && action === "status") {
@@ -183,14 +187,29 @@ export async function handle(
       if (req.method === "POST" && action === "run") {
         const body = await readJson(req);
         if (loadTask(id).status === "done") throw new WbError("完了したタスクは自走できません。先に状態を変えてください。");
-        startRun(launcher, id, field(body, "message"));
+        const running = launcher.runs().find((r) => r.task === id);
+        if (running && body.interrupt === true) {
+          launcher.stop(running);
+          addProgress(loadTask(id), { text: "あなた: 指示を渡すため、画面から自走を止めた", session: null });
+        }
+        const result = startRun(launcher, id, field(body, "message"));
+        return send(res, 200, JSON.stringify({ result }), json);
+      }
+      if (req.method === "POST" && action === "note") {
+        addNote(loadTask(id), field(await readJson(req), "message"));
+        return send(res, 200, "{}", json);
+      }
+      if (req.method === "POST" && action === "unqueue") {
+        if (!dequeue(id)) throw new WbError("このタスクは順番待ちではありません。");
+        addProgress(loadTask(id), { text: "あなた: 順番待ちをやめた", session: null });
         return send(res, 200, "{}", json);
       }
       if (req.method === "POST" && action === "stop") {
-        const running = launcher.current();
-        if (running?.task !== id) throw new WbError("このタスクは自走していません。");
+        const running = launcher.runs().find((r) => r.task === id);
+        if (!running) throw new WbError("このタスクは自走していません。");
         launcher.stop(running);
         addProgress(loadTask(id), { text: "あなた: 画面から自走を止めた", session: null, status: "waiting" });
+        pumpQueue(launcher);
         return send(res, 200, "{}", json);
       }
     }

@@ -16,4 +16,4 @@ node_modules/
 /.workbench/tasks/
 /.workbench/sessions/
 /.workbench/runs/
-/.workbench/run.lock
+/.workbench/queue.json

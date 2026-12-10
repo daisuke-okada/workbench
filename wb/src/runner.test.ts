@@ -1,4 +1,4 @@
-import { addComment } from "./comments.ts";
+import { addComment, addNote } from "./comments.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -42,7 +42,7 @@ const makeTask = () =>
   createTask({ title: "デモ", goal: "動くものを作る", done: "テストが通る", project: "apps/demo", status: "todo" });
 
 /** 実働の1回分の振る舞い。handoff を宣言するか、何もせずに止まるか。 */
-type WorkerStep = { handoff: "waiting" | "review" | null };
+type WorkerStep = { handoff: "waiting" | "review" | null; during?: () => void; text?: string; ok?: boolean };
 
 function fakeDeps(workerSteps: WorkerStep[], verdicts: Verdict[], clock = { t: 0, step: 0 }) {
   const calls: { role: "worker" | "supervisor"; args: string[] }[] = [];
@@ -58,8 +58,10 @@ function fakeDeps(workerSteps: WorkerStep[], verdicts: Verdict[], clock = { t: 0
         const session = args.includes("--resume") ? resumed : sid;
         const step = workerSteps.shift() ?? { handoff: null };
         writeFileSync(join(proj, "work.txt"), `${calls.length}`);
+        step.during?.();
+        if (step.ok === false) return { text: step.text ?? "", ok: false, timedOut: false };
         quiet(() => main(["progress", "作業した", "--session", session, ...(step.handoff ? ["--status", step.handoff] : [])]));
-        return { text: "作業しました", ok: true, timedOut: false };
+        return { text: step.text ?? "作業しました", ok: true, timedOut: false };
       }
       calls.push({ role: "supervisor", args });
       const v = verdicts.shift() ?? { decision: "user", reason: "既定", instruction: "" };
@@ -70,6 +72,7 @@ function fakeDeps(workerSteps: WorkerStep[], verdicts: Verdict[], clock = { t: 0
     log: () => {},
     now: () => clock.t,
     newId: () => `00000000-0000-4000-8000-${String(++ids).padStart(12, "0")}`,
+    after: () => {},
   };
   return { deps, calls, notes };
 }
@@ -202,7 +205,7 @@ test("画面で付いたコメントは、次の再開で一度だけ渡す", ()
   const prompt = calls[2]?.args[1] ?? "";
   assert.match(prompt, /あなたからの返事です: 見ました/);
   assert.match(prompt, /画面でもらったコメント/);
-  assert.match(prompt, /- index\.html の 「追加」: ボタンを大きく/);
+  assert.match(prompt, /- \[コメント\] index\.html の 「追加」: ボタンを大きく/);
 
   run({ taskId: task.id }, deps);
   assert.doesNotMatch(calls[4]?.args[1] ?? "", /画面でもらったコメント/, "渡したコメントは繰り返さない");
@@ -217,11 +220,40 @@ test("実働に渡すコネクタは読み取り専用のものだけ", () => {
   }
 });
 
-test("自走は同時に1つだけ", () => {
+test("同じプロジェクトで別のタスクが自走中なら始めない。終わったらロックを外し、順番待ちを進める", () => {
   const task = makeTask();
-  mkdirSync(join(home, ".workbench"), { recursive: true });
-  writeFileSync(join(home, ".workbench", "run.lock"), JSON.stringify({ pid: process.pid, task: "other" }));
-  assert.throws(() => run({ taskId: task.id }, fakeDeps([], []).deps), WbError);
+  const lock = join(home, ".workbench", "runs", "other.lock");
+  mkdirSync(join(home, ".workbench", "runs"), { recursive: true });
+  writeFileSync(lock, JSON.stringify({ pid: process.ppid, task: "other", project: task.project, startedAt: "2026-12-11T00:00:00+09:00" }));
+  assert.throws(() => run({ taskId: task.id }, fakeDeps([], []).deps), /同じプロジェクト/);
+
+  rmSync(lock);
+  let after = 0;
+  const { deps } = fakeDeps([{ handoff: "waiting" }], []);
+  run({ taskId: task.id }, { ...deps, after: () => (after += 1) });
+  assert.equal(existsSync(join(home, ".workbench", "runs", `${task.id}.lock`)), false);
+  assert.equal(after, 1);
+});
+
+test("自走中に画面で出した指示は、次に実働へ話しかけるとき(差し戻し)に渡す", () => {
+  const task = makeTask();
+  const { deps, calls } = fakeDeps(
+    [{ handoff: "review", during: () => addNote(loadTask(task.id), "ボタンは右下に") }, { handoff: "review" }],
+    [{ decision: "continue", reason: "テストが足りない", instruction: "テストを足す" }, { decision: "user", reason: "完了", instruction: "" }],
+  );
+  run({ taskId: task.id }, deps);
+  const second = calls.filter((c) => c.role === "worker")[1]?.args[1] ?? "";
+  assert.match(second, /差し戻し/);
+  assert.match(second, /- \[指示\] ボタンは右下に/);
+});
+
+test("Claude の利用上限で止まったら、再試行せず返事待ちにして知らせる", () => {
+  const task = makeTask();
+  const { deps, calls, notes } = fakeDeps([{ handoff: null, ok: false, text: "Claude AI usage limit reached|1765400000" }], []);
+  assert.equal(run({ taskId: task.id }, deps), "limit");
+  assert.equal(calls.length, 1);
+  assert.equal(loadTask(task.id).status, "waiting");
+  assert.match(notes.join("\n"), /利用上限/);
 });
 
 test("本物の起動経路でも API キーを渡さず、宣言と審査が回る(偽の claude)", () => {

@@ -1,33 +1,73 @@
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dataDir, wbHome } from "./paths.ts";
-import { WbError } from "./task.ts";
+import { loadTask, WbError } from "./task.ts";
+import { nowIso } from "./time.ts";
 
-/** 自走しているプロセス(run.lock の持ち主)。止まったプロセスのロックは無視する。 */
+/** 同時に自走できるタスクの数。Pro プランの利用上限を早く使い切らないため。 */
+export const MAX_RUNS = 3;
+
+/** 自走しているプロセス(runs/<ID>.lock の持ち主)。止まったプロセスのロックは無視する。 */
 export interface ActiveRun {
   pid: number;
   task: string;
+  project: string;
+  startedAt: string;
 }
 
-export function lockPath(): string {
-  return join(dataDir(), "run.lock");
+function runsDir(): string {
+  return join(dataDir(), "runs");
 }
 
-export function currentRun(): ActiveRun | null {
-  if (!existsSync(lockPath())) return null;
-  const held = JSON.parse(readFileSync(lockPath(), "utf8")) as ActiveRun;
+export function runLockPath(taskId: string): string {
+  return join(runsDir(), `${taskId}.lock`);
+}
+
+function alive(pid: number): boolean {
   try {
-    process.kill(held.pid, 0);
-    return held;
+    process.kill(pid, 0);
+    return true;
   } catch {
-    return null;
+    return false;
   }
 }
 
+export function activeRuns(): ActiveRun[] {
+  if (!existsSync(runsDir())) return [];
+  const runs: ActiveRun[] = [];
+  for (const file of readdirSync(runsDir()).filter((f) => f.endsWith(".lock"))) {
+    try {
+      const held = JSON.parse(readFileSync(join(runsDir(), file), "utf8")) as ActiveRun;
+      if (alive(held.pid)) runs.push(held);
+    } catch {
+      // 書きかけのロックは数えない
+    }
+  }
+  return runs.sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+}
+
+export function writeRunLock(run: ActiveRun): () => void {
+  mkdirSync(runsDir(), { recursive: true });
+  writeFileSync(runLockPath(run.task), JSON.stringify(run));
+  return () => {
+    const path = runLockPath(run.task);
+    if (existsSync(path) && (JSON.parse(readFileSync(path, "utf8")) as ActiveRun).pid === run.pid) rmSync(path, { force: true });
+  };
+}
+
+/** そのタスクを今すぐ始められない理由。始められるなら null。 */
+export function blockedBy(taskId: string, project: string, runs: readonly ActiveRun[]): string | null {
+  if (runs.some((r) => r.task === taskId)) return "このタスクは自走中です。";
+  const same = runs.find((r) => r.project === project);
+  if (same) return `同じプロジェクト(${project === "." ? "workbench" : project})でタスク ${same.task} が自走中です。`;
+  if (runs.length >= MAX_RUNS) return `同時に自走できるのは${MAX_RUNS}つまでです。`;
+  return null;
+}
+
 export function runLogPath(taskId: string): string {
-  return join(dataDir(), "runs", `${taskId}.log`);
+  return join(runsDir(), `${taskId}.log`);
 }
 
 export function readRunLog(taskId: string, lines = 30): string {
@@ -43,26 +83,116 @@ export function runLogStamp(taskId: string): number {
 
 const CLI = join(dirname(fileURLToPath(import.meta.url)), "cli.ts");
 
-/** wb run を画面から切り離して起動する。出力は runs/<ID>.log に追記する。 */
+/**
+ * wb run を画面から切り離して起動する。出力は runs/<ID>.log に追記する。
+ * 起動した時点でロックを書き、wb run 自身がロックを取るまでの間に別のタスクを始めすぎないようにする。
+ */
 export function spawnRun(taskId: string, message?: string): void {
-  mkdirSync(dirname(runLogPath(taskId)), { recursive: true });
+  const task = loadTask(taskId);
+  mkdirSync(runsDir(), { recursive: true });
   const log = openSync(runLogPath(taskId), "a");
   const child = spawn(
     process.execPath,
     ["--no-warnings", CLI, "run", taskId, ...(message ? ["--message", message] : [])],
     { cwd: wbHome(), detached: true, stdio: ["ignore", log, log], env: process.env },
   );
-  child.unref();
   closeSync(log);
+  if (child.pid !== undefined) writeRunLock({ pid: child.pid, task: taskId, project: task.project, startedAt: nowIso() });
+  child.unref();
 }
 
-/** 自走を止める。wb run とそこから起動した claude をまとめて止める(プロセスグループごと)。 */
+/** 自走を止める。wb run とそこから起動した claude をまとめて止め(プロセスグループごと)、終わるまで少し待つ。 */
 export function stopRun(run: ActiveRun): void {
   try {
     process.kill(-run.pid, "SIGTERM");
   } catch {
-    process.kill(run.pid, "SIGTERM");
+    try {
+      process.kill(run.pid, "SIGTERM");
+    } catch {
+      // もう止まっている
+    }
   }
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  for (let i = 0; i < 50 && alive(run.pid); i++) Atomics.wait(wait, 0, 0, 100);
+  rmSync(runLockPath(run.task), { force: true });
+}
+
+// ---- 順番待ち ----
+
+export interface QueueItem {
+  task: string;
+  message?: string;
+  at: string;
+}
+
+function queuePath(): string {
+  return join(dataDir(), "queue.json");
+}
+
+export function loadQueue(): QueueItem[] {
+  return existsSync(queuePath()) ? (JSON.parse(readFileSync(queuePath(), "utf8")) as QueueItem[]) : [];
+}
+
+function saveQueue(items: readonly QueueItem[]): void {
+  mkdirSync(dataDir(), { recursive: true });
+  writeFileSync(queuePath(), `${JSON.stringify(items, null, 2)}\n`);
+}
+
+export function dequeue(taskId: string): boolean {
+  const items = loadQueue();
+  const rest = items.filter((q) => q.task !== taskId);
+  if (rest.length !== items.length) saveQueue(rest);
+  return rest.length !== items.length;
+}
+
+/** 自走の起動と停止。テストでは差し替える。 */
+export interface Launcher {
+  runs(): ActiveRun[];
+  start(taskId: string, message?: string): void;
+  stop(run: ActiveRun): void;
+}
+
+export const defaultLauncher: Launcher = { runs: activeRuns, start: spawnRun, stop: stopRun };
+
+/** 自走させる。上限や同じプロジェクトの自走で始められなければ順番待ちに並べる(同じタスクは指示を差し替える)。 */
+export function requestRun(launcher: Launcher, taskId: string, message?: string): "started" | "queued" {
+  const task = loadTask(taskId);
+  if (task.status === "done") throw new WbError("完了したタスクは自走できません。先に状態を変えてください。");
+  const runs = launcher.runs();
+  if (runs.some((r) => r.task === taskId)) throw new WbError("このタスクは自走中です。");
+  if (blockedBy(taskId, task.project, runs) === null) {
+    dequeue(taskId);
+    launcher.start(taskId, message);
+    return "started";
+  }
+  const item: QueueItem = message ? { task: taskId, message, at: nowIso() } : { task: taskId, at: nowIso() };
+  saveQueue([...loadQueue().filter((q) => q.task !== taskId), item]);
+  return "queued";
+}
+
+/** 順番待ちのうち、今始められるものを並んだ順に始める。始めたタスクの ID を返す。 */
+export function pumpQueue(launcher: Launcher): string[] {
+  const runs = [...launcher.runs()];
+  const started: string[] = [];
+  for (const item of loadQueue()) {
+    let task;
+    try {
+      task = loadTask(item.task);
+    } catch {
+      dequeue(item.task);
+      continue;
+    }
+    if (task.status === "done") {
+      dequeue(item.task);
+      continue;
+    }
+    if (blockedBy(task.id, task.project, runs) !== null) continue;
+    dequeue(task.id);
+    launcher.start(task.id, item.message);
+    runs.push({ pid: 0, task: task.id, project: task.project, startedAt: nowIso() });
+    started.push(task.id);
+  }
+  return started;
 }
 
 /** タスクを作れるプロジェクト: apps/ と learn/ の下のフォルダ(. や _ で始まるものを除く)と、最後に workbench 自体。 */

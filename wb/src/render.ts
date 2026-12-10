@@ -43,8 +43,12 @@ main { max-width: 920px; margin: 0 auto; padding: 32px 20px 64px; }
 header { display:flex; align-items:baseline; justify-content:space-between; gap:16px; margin-bottom:24px; }
 h1 { font-size:20px; margin:0; } h2 { font-size:14px; color:var(--quiet); margin:28px 0 8px; font-weight:600; }
 a { color:inherit; } .quiet { color:var(--quiet); font-size:13px; }
-.card { display:block; background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin:8px 0; text-decoration:none; }
-.card:hover { border-color:var(--quiet); }
+.card { display:block; background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin:8px 0; }
+.card a.title { color:var(--ink); text-decoration:none; } .card a.title:hover { text-decoration:underline; }
+form.inline { display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-top:10px; }
+form.inline input[type=text] { flex:1 1 100%; }
+.cardactions { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+.cardactions form.inline { flex:1; }
 .row { display:flex; gap:10px; align-items:baseline; flex-wrap:wrap; }
 .title { font-weight:600; } .last { margin-top:4px; }
 .badge { font-size:12px; font-weight:600; padding:1px 8px; border-radius:999px; border:1px solid currentColor; white-space:nowrap; }
@@ -110,13 +114,20 @@ for (const f of document.querySelectorAll('form[data-post]')) {
     for (const el of f.elements) {
       if (el.name) body[el.name] = el.type === 'checkbox' ? el.checked : el.value;
     }
+    const via = e.submitter && e.submitter.dataset.post ? e.submitter : f;
+    if (e.submitter && 'interrupt' in e.submitter.dataset) body.interrupt = true;
+    if (e.submitter && 'needsText' in e.submitter.dataset && !String(body.message || '').trim()) {
+      alert('指示を書いてください。');
+      return;
+    }
     const buttons = f.querySelectorAll('button');
     buttons.forEach((b) => { b.disabled = true; });
-    const r = await fetch(f.dataset.post, {
+    const r = await fetch(via.dataset.post, {
       method: 'POST', headers: { 'X-WB': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     });
     if (!r.ok) { alert(await r.text()); buttons.forEach((b) => { b.disabled = false; }); return; }
     const data = await r.json().catch(() => ({}));
+    if (data.result === 'queued') alert('今は始められないので、順番待ちに並べました。空いたら自動で始まります。');
     if (data.redirect) location.href = data.redirect; else location.reload();
   });
 }
@@ -171,7 +182,10 @@ function badge(status: Status): Raw {
 export interface ListView {
   projects: readonly string[];
   templates: readonly string[];
-  running: string | null;
+  /** 自走中のタスク(始めた時刻と、自走の記録の最新1行) */
+  runs: readonly { task: string; startedAt: string; last: string }[];
+  /** 順番待ちのタスク(並んだ順) */
+  queued: readonly string[];
   /** 作ったばかりのプロジェクト。新しいタスクの欄で選んだ状態にする */
   selected?: string | null;
 }
@@ -184,8 +198,8 @@ const TEMPLATE_LABEL: Record<string, string> = {
 export interface TaskView {
   /** このタスクが自走中 */
   running: boolean;
-  /** どれかのタスクが自走中(同時に1つだけ) */
-  busy: boolean;
+  /** このタスクが順番待ち */
+  queued: boolean;
   log: string;
   /** プロジェクトの mockup/ にある HTML(mockup/ からの相対パス)と、それを配信する URL の頭 */
   mockups: { base: string; files: readonly string[] } | null;
@@ -193,14 +207,51 @@ export interface TaskView {
   pending: readonly string[];
 }
 
-function card(task: Task, now: Date, running: boolean): Raw {
+type RunInfo = ListView["runs"][number];
+
+function elapsed(startedAt: string, now: Date): string {
+  const minutes = Math.max(0, Math.floor((now.getTime() - Date.parse(startedAt)) / 60_000));
+  return minutes < 60 ? `${minutes}分` : `${Math.floor(minutes / 60)}時間${minutes % 60}分`;
+}
+
+/** 一覧のカードから出せる操作。状態ごとに変える。 */
+function cardActions(task: Task, run: RunInfo | undefined, queued: boolean): Raw | null {
+  const id = task.id;
+  if (run) {
+    return html`<form class="inline" data-post="/t/${id}/note">
+  <input type="text" name="message" placeholder="自走中への指示">
+  <button class="quietbtn" type="submit" data-needs-text>次の区切りで伝える</button>
+  <button class="quietbtn" type="submit" data-post="/t/${id}/run" data-interrupt data-needs-text>止めてすぐ伝える</button>
+  <button class="quietbtn" type="submit" data-post="/t/${id}/stop">止める</button>
+</form>`;
+  }
+  if (queued) {
+    return html`<form class="inline" data-post="/t/${id}/unqueue"><span class="quiet">空いたら自動で始まります。</span>
+  <button class="quietbtn" type="submit">順番待ちをやめる</button></form>`;
+  }
+  if (task.status === "done") return null;
+  const yourTurn = task.status === "waiting" || task.status === "review";
+  return html`<div class="cardactions"><form class="inline" data-post="/t/${id}/run">
+  <input type="text" name="message" placeholder="${yourTurn ? "返事や指示(空なら「続けて」)" : "指示(任意)"}">
+  <button class="primary" type="submit">${yourTurn ? "返事して再開" : "自走させる"}</button>
+</form>${task.status === "review"
+    ? html`<form class="inline" data-post="/t/${id}/status"><input type="hidden" name="status" value="done"><button class="quietbtn" type="submit">完了にする</button></form>`
+    : null}</div>`;
+}
+
+function card(task: Task, now: Date, run: RunInfo | undefined, queued: boolean): Raw {
   const last = task.log.at(-1);
-  const attention = task.status === "waiting" || task.status === "review";
-  return html`<a class="card${attention ? raw(` attention ${task.status}`) : ""}" href="/t/${task.id}">
-  <div class="row">${badge(task.status)}${running ? html`<span class="running">自走中</span>` : null}<span class="title">${task.title}</span>
+  const attention = !run && (task.status === "waiting" || task.status === "review");
+  const mark = run
+    ? html`<span class="running">自走中 ${elapsed(run.startedAt, now)}</span>`
+    : queued ? html`<span class="running">順番待ち</span>` : null;
+  const line = run?.last || last?.text;
+  return html`<div class="card${attention ? raw(` attention ${task.status}`) : ""}">
+  <div class="row">${badge(task.status)}${mark}<a class="title" href="/t/${task.id}">${task.title}</a>
     <span class="quiet">${projectLabel(task.project)} · ${ago(task.updated, now)}</span></div>
-  ${last ? html`<div class="last quiet">${last.text}</div>` : null}
-</a>`;
+  ${line ? html`<div class="last quiet">${line}</div>` : null}
+  ${cardActions(task, run, queued)}
+</div>`;
 }
 
 const GROUPS: readonly { title: string; statuses: readonly Status[] }[] = [
@@ -236,17 +287,23 @@ function newTaskForm(view: ListView): Raw {
   <label>題<input type="text" name="title" required placeholder="例: 家族で共有する todo アプリ"></label>
   <label>目的<input type="text" name="goal" required placeholder="何のためにやるか"></label>
   <label>完了条件<input type="text" name="done" required placeholder="どうなったら完了か(確かめられる形で)"></label>
-  <div class="actions"><label class="check"><input type="checkbox" name="run"${view.running ? raw(" disabled") : null}> 作ったらすぐ自走させる</label>
+  <div class="actions"><label class="check"><input type="checkbox" name="run"> 作ったらすぐ自走させる(空いていなければ順番待ち)</label>
   <button class="primary" type="submit">作る</button></div>
 </form></section>`;
 }
 
-export function renderList(tasks: Task[], now: Date = new Date(), view: ListView = { projects: [], templates: [], running: null }): string {
-  const groups = GROUPS.map((g) => {
-    const items = tasks.filter((t) => g.statuses.includes(t.status));
-    if (items.length === 0) return null;
-    return html`<h2>${g.title}(${items.length})</h2>${items.map((t) => card(t, now, t.id === view.running))}`;
-  }).filter((g): g is Raw => g !== null);
+export function renderList(tasks: Task[], now: Date = new Date(), view: ListView = { projects: [], templates: [], runs: [], queued: [] }): string {
+  const runOf = (t: Task) => view.runs.find((r) => r.task === t.id);
+  const isQueued = (t: Task) => view.queued.includes(t.id);
+  const active = tasks.filter((t) => runOf(t) || isQueued(t));
+  const rest = tasks.filter((t) => !active.includes(t));
+  const sections = [
+    { title: "自走中・順番待ち", items: active },
+    ...GROUPS.map((g) => ({ title: g.title, items: rest.filter((t) => g.statuses.includes(t.status)) })),
+  ];
+  const groups = sections
+    .filter((g) => g.items.length > 0)
+    .map((g) => html`<h2>${g.title}(${g.items.length})</h2>${g.items.map((t) => card(t, now, runOf(t), isQueued(t)))}`);
   return page(
     "workbench",
     html`<header><h1>workbench</h1><span class="quiet">${tasks.length} 件のタスク</span></header>
@@ -283,7 +340,17 @@ function runSection(task: Task, view: TaskView): Raw {
   if (view.running) {
     return html`<section class="block"><h3>自走</h3>
 <div class="actions"><span class="running">自走中です。あなたの番になったら通知します。</span>
-<form data-post="/t/${task.id}/stop"><button class="quietbtn" type="submit">止める</button></form></div>${log}</section>`;
+<form data-post="/t/${task.id}/stop"><button class="quietbtn" type="submit">止める</button></form></div>
+<form class="inline" data-post="/t/${task.id}/note">
+  <input type="text" name="message" required placeholder="自走中への指示">
+  <button class="quietbtn" type="submit">次の区切りで伝える</button>
+  <button class="quietbtn" type="submit" data-post="/t/${task.id}/run" data-interrupt>止めてすぐ伝える</button>
+</form>${log}</section>`;
+  }
+  if (view.queued) {
+    return html`<section class="block"><h3>自走</h3>
+<form class="inline" data-post="/t/${task.id}/unqueue"><span class="running">順番待ちです。空いたら自動で始まります。</span>
+<button class="quietbtn" type="submit">順番待ちをやめる</button></form>${log}</section>`;
   }
   if (task.status === "done") return html`<section class="block"><h3>自走</h3><p class="quiet">完了したタスクです。</p></section>`;
   const yourTurn = task.status === "waiting" || task.status === "review";
@@ -294,12 +361,11 @@ function runSection(task: Task, view: TaskView): Raw {
   return html`<section class="block"><h3>${yourTurn ? "返事して再開" : "自走させる"}</h3>
 <form class="stack" data-post="/t/${task.id}/run">
   <textarea name="message" placeholder="${placeholder}"${yourTurn && !hasComments ? raw(" required") : null}></textarea>
-  <div class="actions"><button class="primary" type="submit"${view.busy ? raw(" disabled") : null}>${yourTurn ? "返事して再開" : "自走させる"}</button>
-  ${view.busy ? html`<span class="quiet">別のタスクが自走中です(同時に1つだけ)。</span>` : null}</div>
+  <div class="actions"><button class="primary" type="submit">${yourTurn ? "返事して再開" : "自走させる"}</button></div>
 </form>${log ? html`<details><summary class="quiet">前回の自走の記録</summary>${log}</details>` : null}</section>`;
 }
 
-export function renderTask(task: Task, now: Date = new Date(), view: TaskView = { running: false, busy: false, log: "", mockups: null, pending: [] }): string {
+export function renderTask(task: Task, now: Date = new Date(), view: TaskView = { running: false, queued: false, log: "", mockups: null, pending: [] }): string {
   const buttons = STATUSES.map(
     (s) => html`<button type="button" data-status="${s}" aria-pressed="${s === task.status ? "true" : "false"}" class="s-${s}">${STATUS_LABEL[s]}</button>`,
   );
