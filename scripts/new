@@ -43,7 +43,8 @@ cp "$root/kit/verify/lib.sh" "$target/.workbench/verify-lib.sh"
 
 # 名前の埋め込み(Lean のパッケージ名などは英数字のみのため、ハイフンを除いた形も用意)
 pascal="$(echo "$name" | awk -F- '{for(i=1;i<=NF;i++) printf toupper(substr($i,1,1)) substr($i,2)}')"
-grep -rlE '\{\{(NAME|SLUG)\}\}' "$target" 2>/dev/null | while read -r f; do
+# 埋め込む場所が無い雛形もある(grep は見つからないと 1 を返し、pipefail で止まるので || true)
+{ grep -rlE '\{\{(NAME|SLUG)\}\}' "$target" 2>/dev/null || true; } | while read -r f; do
   sed -e "s/{{NAME}}/$pascal/g" -e "s/{{SLUG}}/$name/g" "$f" > "$f.tmp" && mv "$f.tmp" "$f"
 done
 

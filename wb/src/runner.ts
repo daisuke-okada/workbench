@@ -45,8 +45,14 @@ export const READ_ONLY_CONNECTOR_TOOLS = [
   "mcp__claude_ai_Google_Sheets__get_values",
 ];
 
-const WORKER_TOOLS = ["Bash", "Edit", "Write", "Read", "Glob", "Grep", "WebSearch", "WebFetch", ...READ_ONLY_CONNECTOR_TOOLS];
-const SUPERVISOR_TOOLS = ["Read", "Glob", "Grep", "Bash(git diff:*)", "Bash(git status:*)", "Bash(git log:*)"];
+/**
+ * Claude Docs は、調べ物や学習のノートを書く場所なので自走でも書かせる。
+ * 消す(delete)と外へ書き出す(export)は入れない。共有はこのコネクタではできない。
+ */
+export const DOCS_TOOLS = ["guide", "read", "query", "create", "update", "batch"].map((t) => `mcp__claude_ai_Claude_Docs__${t}`);
+
+const WORKER_TOOLS = ["Bash", "Edit", "Write", "Read", "Glob", "Grep", "WebSearch", "WebFetch", ...READ_ONLY_CONNECTOR_TOOLS, ...DOCS_TOOLS];
+const SUPERVISOR_TOOLS = ["Read", "Glob", "Grep", "Bash(git diff:*)", "Bash(git status:*)", "Bash(git log:*)", ...["guide", "read", "query"].map((t) => `mcp__claude_ai_Claude_Docs__${t}`)];
 
 export function workerArgs(message: string, session: string, resume: boolean): string[] {
   return checked([

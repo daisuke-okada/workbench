@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# 成果は Claude Docs にあり、このフォルダに確かめるものはない。決まり(CLAUDE.md)があることだけ確かめる。
+set -uo pipefail
+cd "$(dirname "$0")" || exit 1
+. .workbench/verify-lib.sh
+
+step "決まり(CLAUDE.md)がある" test -s CLAUDE.md
+finish

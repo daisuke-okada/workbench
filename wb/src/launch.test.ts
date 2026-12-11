@@ -7,11 +7,11 @@ import { after, before, beforeEach, test } from "node:test";
 import { execFileSync } from "node:child_process";
 import { activeRuns, groupOf, listProjects, listTemplates, loadQueue, MAX_RUNS, pumpQueue, runLogPath, spawnRun, type ActiveRun } from "./launch.ts";
 import { needsYou } from "./guard.ts";
-import { renderList, renderTask } from "./render.ts";
+import { docLinks, renderList, renderTask } from "./render.ts";
 import type { Preview, Previewer } from "./preview.ts";
 import { startServer, type Launcher } from "./server.ts";
 import { main } from "./cli.ts";
-import { createTask, loadTask, WbError } from "./task.ts";
+import { addProgress, createTask, loadTask, WbError } from "./task.ts";
 
 const quiet = <T>(fn: () => T): T => {
   const log = console.log;
@@ -331,4 +331,15 @@ test("一覧のカードに、動かしてみる/開く/アプリを止めるを
   assert.ok(on.includes(`data-post="/t/${task.id}/unpreview"`));
   const none = renderList([task], new Date(), { ...base, previews: [], previewable: [] });
   assert.ok(!none.includes(`/t/${task.id}/preview`), "npm start が無ければ出さない");
+});
+
+test("進捗に書かれたドキュメントのリンクを、新しい順に「ドキュメントを開く」として出す", () => {
+  let task = make("review");
+  task = addProgress(task, { text: "下書き https://claude.ai/artifact/AAA111 を作成", session: null });
+  task = addProgress(task, { text: "続き https://claude.ai/artifact/BBB222 と https://claude.ai/artifact/AAA111", session: null });
+  assert.deepEqual(docLinks(task), ["https://claude.ai/artifact/BBB222", "https://claude.ai/artifact/AAA111"]);
+  const page = renderList([task], new Date(), { projects: ["."], templates: [], runs: [], queued: [], previews: [], previewable: [] });
+  assert.ok(page.includes('href="https://claude.ai/artifact/BBB222"'));
+  assert.ok(page.includes("ドキュメント1を開く"));
+  assert.ok(!renderList([make()], new Date(), { projects: ["."], templates: [], runs: [], queued: [], previews: [], previewable: [] }).includes("ドキュメント"));
 });

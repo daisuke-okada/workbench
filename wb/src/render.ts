@@ -50,7 +50,7 @@ form.inline input[type=text] { flex:1 1 100%; }
 .cardactions { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
 .cardactions form.inline { flex:1; }
 .row { display:flex; gap:10px; align-items:baseline; flex-wrap:wrap; }
-.title { font-weight:600; } .last { margin-top:4px; }
+.title { font-weight:600; } .docs { margin-top:6px; font-size:14px; } .last { margin-top:4px; }
 .badge { font-size:12px; font-weight:600; padding:1px 8px; border-radius:999px; border:1px solid currentColor; white-space:nowrap; }
 .s-waiting { color:var(--waiting); } .s-review { color:var(--review); } .s-doing { color:var(--doing); }
 .s-todo { color:var(--todo); } .s-done { color:var(--done); }
@@ -201,6 +201,7 @@ export interface ListView {
 const TEMPLATE_LABEL: Record<string, string> = {
   "app/ts": "アプリ(TypeScript)",
   "learn/lean": "学習(Lean)",
+  "learn/docs": "調べ物・学習ノート(Claude Docs)",
 };
 
 export interface TaskView {
@@ -220,6 +221,25 @@ export interface TaskView {
 }
 
 type RunInfo = ListView["runs"][number];
+
+/** 進捗に書かれた Claude Docs などのリンク(新しい順、重複なし)。調べ物や学習ノートの置き場所。 */
+export function docLinks(task: Task): string[] {
+  const found: string[] = [];
+  for (const entry of [...task.log].reverse()) {
+    for (const m of entry.text.matchAll(/https:\/\/claude\.ai\/(?:code\/)?artifact\/[A-Za-z0-9_-]+/g)) {
+      if (!found.includes(m[0])) found.push(m[0]);
+    }
+  }
+  return found;
+}
+
+function docLinksRow(task: Task, limit: number): Raw | null {
+  const links = docLinks(task).slice(0, limit);
+  if (links.length === 0) return null;
+  return html`<div class="row docs">${links.map(
+    (url, i) => html`<a href="${url}" target="_blank" rel="noopener">${links.length > 1 ? `ドキュメント${i + 1}を開く` : "ドキュメントを開く"}</a>`,
+  )}</div>`;
+}
 
 function elapsed(startedAt: string, now: Date): string {
   const minutes = Math.max(0, Math.floor((now.getTime() - Date.parse(startedAt)) / 60_000));
@@ -272,6 +292,7 @@ function card(task: Task, now: Date, run: RunInfo | undefined, queued: boolean, 
   <div class="row">${badge(task.status)}${mark}<a class="title" href="/t/${task.id}">${task.title}</a>
     <span class="quiet">${projectLabel(task.project)} · ${ago(task.updated, now)}</span></div>
   ${line ? html`<div class="last quiet">${line}</div>` : null}
+  ${docLinksRow(task, 3)}
   ${cardActions(task, run, queued, view.previews.find((p) => p.project === task.project), view.previewable.includes(task.project))}
 </div>`;
 }
@@ -401,6 +422,7 @@ export function renderTask(task: Task, now: Date = new Date(), view: TaskView = 
     `${task.title} · workbench`,
     html`<header><h1>${task.title}</h1><a class="quiet" href="/">一覧へ</a></header>
 <div class="row">${badge(task.status)}<span class="quiet">${projectLabel(task.project)} · ${task.id} · 更新 ${ago(task.updated, now)}</span></div>
+${docLinksRow(task, 10)}
 ${runSection(task, view)}
 ${mockupSection(task, view.mockups, view.pending)}
 <section class="block"><h3>目的</h3><p class="pre">${task.goal}</p></section>
